@@ -71,7 +71,7 @@ function isMobridgeProviderKey(key: string) {
 
 // 单个模型能力条目：字段照抄 Qoder 自己落盘的形状。
 // thinking 缺省时写空能力（跟 Qoder 为「不支持思考的模型」落盘的形状一致），不要省键。
-export function qoderModelEntry(model, { idOf = (m: { upstream: string }) => m.upstream, labelOf = (m: { id: string }) => m.id } = {}) {
+export function qoderModelEntry(model, { idOf = (m: { upstream?: string, id?: string }) => m.upstream ?? m.id, labelOf = (m: { name?: string, id?: string }) => m.name || m.id } = {}) {
   const entry: Record<string, unknown> = {
     model: idOf(model),
     displayName: labelOf(model),

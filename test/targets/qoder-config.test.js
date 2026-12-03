@@ -43,6 +43,15 @@ test('qoderModelEntry：没有思考档位时写空能力，不省键', () => {
   assert.equal('contextWindow' in qoderModelEntry({ upstream: 'x', id: 'x', context: null }), false);
 });
 
+test('qoderModelEntry：OC 线 ModelInfo 没有 upstream 字段时，model 兜底到 id（2026-11-30 实锤）', () => {
+  // OC 线的 published 是 ModelInfo（id: 'opencode/xxx'，无 upstream）——此前默认 idOf 取
+  // m.upstream 得到 undefined，写进 Qoder 的模型 model 全空、客户端里不可用。
+  const oc = { id: 'opencode/big-pickle', name: 'Big Pickle', context: 1048576, images: false };
+  const entry = qoderModelEntry(oc);
+  assert.equal(entry.model, 'opencode/big-pickle', 'model 兜底到 id——转发口认这个名');
+  assert.equal(entry.displayName, 'Big Pickle', 'displayName 用 name（无 name 回退 id）');
+});
+
 test('mergeQoderProviders：只动自己的键，用户自己的 qoder-custom-* 原样保留', () => {
   const document = {
     enabledPlugins: { 'a@x': true },
