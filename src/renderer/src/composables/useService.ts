@@ -154,8 +154,17 @@ function friendly(error: unknown): string {
   return (error as Error)?.message || String(error || '未知错误')
 }
 
-// 有副作用的动作超时后不自动重试，避免重复写入。
-const NO_RETRY = new Set(['import', 'restart', 'remove'])
+// 有副作用的动作超时后不自动重试，避免重复写入、安装、授权或消耗上游额度。
+// inspect-targets / ac-detect / ac-refresh / refresh 等只读动作仍允许超时重试。
+// 有副作用的动作超时后不自动重试，避免重复写入、安装、授权或消耗上游额度。
+// inspect-targets / ac-detect / ac-refresh / refresh 也不重试——体检类动作重复跑没有意义。
+const NO_RETRY = new Set([
+  'remove-all', 'import', 'restart', 'remove', 'probe', 'probe-stop', 'oc-probe-selected', 'selection', 'target',
+  'service-stop', 'service-start', 'choose-config', 'find-config', 'pick-target-path', 'refresh', 'ac-refresh',
+  'sn-save-key', 'sn-clear-key', 'sn-save-base', 'sn-reset-base', 'sn-validate', 'sn-probe', 'sn-selection', 'sn-import', 'sn-remove',
+  'ac-install', 'ac-login', 'ac-save-gateway', 'ac-reset-gateway', 'ac-selection', 'ac-probe', 'ac-import', 'ac-remove',
+  'quit-confirm', 'quit-cancel', 'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key',
+])
 
 // 底层调用：不做闸门、不碰本地忙碌位（闸门与忙碌位由 run / pushBusy 负责）。
 // keepNote=true 时不清空提示条（循环里每次推进都由调用方更新进度文案）。
@@ -167,18 +176,27 @@ export async function callAction(
 ): Promise<{ ok: boolean, result?: unknown, error?: string }> {
   const limit = timeoutMs ?? (['probe', 'import'].includes(name) ? 150000 : 20000)
   if (!opts?.keepNote) note('')
-  try {
-    const attempt = async (): Promise<{ ok: boolean, result?: unknown, error?: string }> => {
-      const envelope = await Promise.race([
+  const attempt = async (): Promise<{ ok: boolean, result?: unknown, error?: string }> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
         window.bridge.action(name, value),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('请求超时，请稍候重试')), limit)),
-      ])
-      return envelope as { ok: boolean, result?: unknown, error?: string }
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('请求超时，请稍候重试')), limit)
+        }),
+      ]) as { ok: boolean, result?: unknown, error?: string }
+    } finally {
+      if (timer) clearTimeout(timer)
     }
+  }
+  try {
     let envelope = await attempt()
     if (!envelope.ok && /超时|timeout/i.test(envelope.error || '') && !NO_RETRY.has(name)) envelope = await attempt()
     return envelope
   } catch (error) {
+    if (/超时|timeout/i.test(friendly(error)) && !NO_RETRY.has(name)) {
+      try { return await attempt() } catch (retryError) { return { ok: false, error: friendly(retryError) } }
+    }
     return { ok: false, error: friendly(error) }
   }
 }

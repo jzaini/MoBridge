@@ -293,12 +293,15 @@ async function action(name: ActionName, value: unknown): Promise<Record<string, 
   if (state.probe?.running) throw new Error('模型检测正在进行，结束后才能继续')
   if (state.phase !== 'ready' && !(name === 'system-proxy' && state.phase === 'error'))
     throw new Error(state.phase === 'reading' ? '正在重读模型目录，请稍候' : '请等待服务就绪后再操作')
-  if (name === 'system-proxy' && typeof value !== 'boolean') throw new Error('代理开关必须为布尔值')
-  // 日日新的动作不需要 WorkBuddy 的 models.json，也不受「服务是否 ready」影响：
-  // 它只跟用户填的 Key 和上游通不通有关。所以单独放行，不进下面那段导入流程。
-  if (name.startsWith('sn-')) return await actionSensenova(name, value)
-  if (name.startsWith('ac-')) return await actionAtomcode(name, value)
   if (name === 'inspect-targets') return await callService('inspect-targets')
+  // 日日新 / AtomCode 与普通动作共用主进程忙碌门禁，避免并发选择、安装或登录。
+  if (name.startsWith('sn-') || name.startsWith('ac-')) {
+    actionBusy = name; publish()
+    try {
+      if (name.startsWith('sn-')) return await actionSensenova(name, value)
+      return await actionAtomcode(name, value)
+    } finally { actionBusy = false; publish() }
+  }
   if (name === 'settings') {
     const patch = (value && typeof value === 'object') ? value as Record<string, unknown> : {}
     const result = await callService('settings', patch)
@@ -480,8 +483,11 @@ async function startService() {
     // 端口按设置算好后传下去：服务只认环境变量，不必自己再解析一遍设置。
     env: {
       ...process.env, ELECTRON_RUN_AS_NODE: '1', MOBRIDGE_DATA_DIR: dataDir,
+      // 主进程总会传数据目录；只有用户未覆盖默认目录时才允许登记真实家族 registry。
+      // 隔离/测试数据目录不得覆盖真实 registry 分片。
+      MOBRIDGE_REGISTRY: process.env.MOBRIDGE_DATA_DIR ? '0' : (process.env.MOBRIDGE_REGISTRY ?? '1'),
       MOBRIDGE_PORT: String(servicePort), MOBRIDGE_ATOMCODE_PORT: String(atomcodePort),
-      MOBRIDGE_CHANGELOG: app.isPackaged ? path.join(process.resourcesPath, 'changelog.md') : path.join(app.getAppPath(), 'docs', 'CHANGELOG.md'),
+      MOBRIDGE_CHANGELOG: app.isPackaged ? path.join(process.resourcesPath, 'changelog.md') : path.join(app.getAppPath(), 'CHANGELOG.md'),
       // 版本号单一真源是 package.json（app.getVersion 读它）：服务层状态里显示的
       // 应用版本从环境变量拿，不再自己写死一份——发版只改 package.json 一处。
       MOBRIDGE_VERSION: app.getVersion(),
@@ -564,9 +570,10 @@ else {
           setTimeout(() => { if (quitResolver === resolve) { quitResolver = null; resolve(null) } }, 15000)
         })
         quitResolver = null
-        decision = decided
+        decision = decided ?? { remove: false }
+      } else {
+        decision = { remove: false }
       }
-      if (!decision) { quitStage = 'none'; return }
       // 先亮"正在退出"遮罩再动配置/服务：摘条目 + 停端口可能好几秒，
       // 期间窗口必须明确说"在收摊"，而不是看起来像卡死。
       quitting = true

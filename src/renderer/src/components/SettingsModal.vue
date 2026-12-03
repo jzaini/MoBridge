@@ -307,7 +307,10 @@ async function onRemoveAll(): Promise<void> {
   removeAllBusy.value = true
   try {
     await callAction('remove-all', undefined, 60000)
-    note('已移除墨桥写入的全部配置条目', 'ok')
+    const envelope = await callAction('remove-all', undefined, 60000)
+    if (!envelope.ok) throw new Error(envelope.error || '移除失败')
+    const result = (envelope.result || {}) as { ok?: boolean, summary?: Array<{ skipped?: string }> }
+    if (result.ok === false) throw new Error(`有 ${result.summary?.filter(row => row.skipped).length || 0} 组移除失败，其余已移除；详见通知`)
   } catch (e) {
     notifyFailure(e)
   } finally {

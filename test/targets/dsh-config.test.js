@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { renderPatch, dshProvider, dshModelEntry, syncDshProvider, listDshProfiles, PROVIDER_ID } from '../../src/service/config/dsh-config.ts';
+import { renderPatch, dshProvider, dshModelEntry, syncDshProvider, listDshProfiles, ownedProviderIds, PROVIDER_ID } from '../../src/service/config/dsh-config.ts';
 
 const PATCH = `# 用户自己的注释保留
 - id: ui-settings
@@ -27,6 +27,12 @@ const PATCH = `# 用户自己的注释保留
     models: []
 `;
 const FREE = [{ id: 'opencode/space-bunny-free', name: 'space bunny free', images: true, context: 1048576, output: 524288, chatOnly: false }];
+
+test('ownedProviderIds 只认精确家族 id 与连字符子命名空间', () => {
+  const text = renderPatch('', dshProvider(FREE, 'http://127.0.0.1/v1', 'k'));
+  const withOthers = text.replace('      mobridge:', '      mobridgeish:\n        models: []\n      mobridge:');
+  assert.deepEqual(ownedProviderIds(withOthers), [PROVIDER_ID]);
+});
 
 test('写入 provider：只新增自己的块，其他 provider 与注释原样保留', () => {
   const text = renderPatch(PATCH, dshProvider(FREE, 'http://127.0.0.1:41980/v1', 'k-1'));
@@ -61,6 +67,73 @@ test('SN 直连写入 DSH：id=上游真名，label 带 SN · 前缀（命名契
   assert.equal(entry.id, 'sensenova-6.8-flash', '真正发给商汤的报文用上游真名');
   assert.equal(entry.name, 'SN · SenseNova 6.8 Flash', '展示名带家族前缀（不许裸名）');
   assert.notEqual(entry.name, entry.id, 'name 与 id 不同串——WorkBuddy/DSH 的 name:id 展示不会连读两遍');
+});
+
+// 回归（2026-11-30）：移除必须按 providerId 摘自己的键。此前 removeProvider 写死
+// mobridge，AC/SN 线移除永远报“配置未改动”；共存时点 AC 移除还会误删 OpenCode 线。
+test('按 providerId 摘除 AC/SN 线条目，回到原文', () => {
+  for (const id of ['mobridge-atomcode', 'mobridge-sensenova']) {
+    const added = renderPatch(PATCH, dshProvider(FREE, 'http://127.0.0.1:41980/v1', 'k-1'), id);
+    assert.match(added, new RegExp(id + ':'));
+    assert.equal(renderPatch(added, null, id), PATCH);
+    // 用别的 providerId 移除不能碰这条条目
+    assert.equal(renderPatch(added, null), added);
+  }
+});
+
+test('三线共存：各删各的，互不擦除', () => {
+  let text = renderPatch(PATCH, dshProvider(FREE, 'http://127.0.0.1:41980/v1', 'k-1'));
+  text = renderPatch(text, dshProvider(FREE, 'http://127.0.0.1:31282/v1', 'k-2'), 'mobridge-atomcode');
+  text = renderPatch(text, dshProvider(FREE, 'https://token.sensenova.cn/v1', 'k-3'), 'mobridge-sensenova');
+  const acRemoved = renderPatch(text, null, 'mobridge-atomcode');
+  assert.equal(acRemoved.includes('mobridge-atomcode'), false);
+  assert.match(acRemoved, /mobridge:/);
+  assert.match(acRemoved, /mobridge-sensenova:/);
+  const ocRemoved = renderPatch(acRemoved, null);
+  assert.equal(ocRemoved.includes('mobridge:'), false);
+  assert.match(ocRemoved, /mobridge-sensenova:/);
+  assert.equal(renderPatch(ocRemoved, null, 'mobridge-sensenova'), PATCH);
+});
+
+test('syncDshProvider：AC 线空模型收摊只摘 mobridge-atomcode', async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ferry-dsh-ac-'));
+  const profile = path.join(home, 'profiles', 'desktop');
+  await fs.mkdir(profile, { recursive: true });
+  await fs.writeFile(path.join(profile, 'cordis.patch.yml'), PATCH);
+  await fs.writeFile(path.join(profile, 'package.json'), '{"name":"p"}');
+  const profiles = await listDshProfiles(home);
+  const wrote = await syncDshProvider(profiles, FREE, 'http://127.0.0.1:31282/v1', 'k-2', { allowEmpty: true, providerId: 'mobridge-atomcode', displayName: '墨桥 · AtomCode' });
+  assert.equal(wrote.changed, true);
+  const cleaned = await syncDshProvider(profiles, [], '', '', { allowEmpty: true, providerId: 'mobridge-atomcode' });
+  assert.equal(cleaned.changed, true);
+  assert.equal(await fs.readFile(path.join(profile, 'cordis.patch.yml'), 'utf8'), PATCH);
+  await fs.rm(home, { recursive: true, force: true });
+});
+
+test('非数组顶层与注释-only 移除不破坏原文', () => {
+  assert.throws(() => renderPatch('foo: bar\n', dshProvider(FREE, 'http://x', 'k')), /顶层必须是 YAML 数组/);
+  assert.throws(() => renderPatch('- id: [unclosed', dshProvider(FREE, 'http://x', 'k')), /YAML/);
+  assert.equal(renderPatch('# keep me\n', null), '# keep me\n');
+  const added = renderPatch('# keep me\n', dshProvider(FREE, 'http://x', 'k'));
+  assert.match(added, /# keep me/);
+});
+
+test('syncDshProvider：后续 profile 失败时回滚已写入 profile', async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ferry-dsh-rollback-'));
+  try {
+    const profiles = [];
+    for (const name of ['a-good', 'z-bad']) {
+      const profile = path.join(home, 'profiles', name);
+      await fs.mkdir(profile, { recursive: true });
+      await fs.writeFile(path.join(profile, 'package.json'), '{}');
+      await fs.writeFile(path.join(profile, 'cordis.patch.yml'), PATCH);
+      profiles.push({ name, patchFile: path.join(profile, 'cordis.patch.yml') });
+    }
+    await fs.writeFile(profiles[1].patchFile, '- id: [unclosed\n');
+    await assert.rejects(syncDshProvider(profiles, FREE, 'http://x', 'k'), /YAML/);
+    const kept = await fs.readFile(profiles[0].patchFile, 'utf8');
+    assert.equal(kept, PATCH, '回滚：失败的写入必须把已写入的 profile 恢复原状');
+  } finally { await fs.rm(home, { recursive: true, force: true }); }
 });
 
 test('从空 patch 起步也能建出结构', () => {
@@ -98,6 +171,14 @@ test('syncDshProvider：写入、幂等、备份、退出清理', async () => {
   assert.equal(final, PATCH);
   assert.equal(final.includes(PROVIDER_ID), false);
   await fs.rm(home, { recursive: true, force: true });
+});
+
+test('非数组顶层与注释-only 移除不破坏原文', () => {
+  assert.throws(() => renderPatch('foo: bar\n', dshProvider(FREE, 'http://x', 'k')), /顶层必须是 YAML 数组/);
+  assert.throws(() => renderPatch('- id: [unclosed', dshProvider(FREE, 'http://x', 'k')), /YAML/);
+  assert.equal(renderPatch('# keep me\n', null), '# keep me\n');
+  const added = renderPatch('# keep me\n', dshProvider(FREE, 'http://x', 'k'));
+  assert.match(added, /# keep me/);
 });
 
 test('listDshProfiles 跳过 node_modules 之类的非 profile 目录', async () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { OWNER as KERNEL_OWNER } from '@mofamily/kernel';
 import { SOURCE_OWNERS, OWNER_FIELD, atomicWrite, pruneBackups } from '../sync/sync.ts';
 
 // provider 显示名按来源分流(与 DSH/墨坊分支各自传的名同口径)。
@@ -23,9 +24,9 @@ const PROVIDER_NAMES = {
 // 我们的 provider 键有固定前缀，配合条目内的 owner 标记双重识别：
 // 键前缀让人在 Qoder 设置列表里也能一眼认出「这是墨桥写的」。
 export function providerKeyOf(source: keyof typeof SOURCE_OWNERS) {
-  return `qoder-custom-mobridge-${source}`;
+  return `qoder-custom-${KERNEL_OWNER.mobridge}-${source}`;
 }
-const PROVIDER_KEY_PREFIX = 'qoder-custom-mobridge-';
+const PROVIDER_KEY_PREFIX = `qoder-custom-${KERNEL_OWNER.mobridge}-`;
 
 // 数据目录规则：CN 版与桌面国际版都可能装，优先 settings.json 已存在的那份；
 // 两个都不存在时回落 CN 版路径（用户的实际环境就是 CN 版，报错信息也对准它）。
@@ -90,7 +91,7 @@ export function qoderModelEntry(model, { idOf = (m: { upstream: string }) => m.u
 
 // 一条完整的自定义 provider。endpoint 是 Base URL（不带 /chat/completions，
 // Qoder 自己拼路径——官方示例格式就是 https://api.example.com/v1）。
-export function qoderProvider(models, baseUrl, key, { source, owner, idOf, labelOf } = {}) {
+export function qoderProvider(models: any[], baseUrl: string, key: string, { source, owner, idOf, labelOf }: { source?: string, owner?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const resolvedSource = (source as keyof typeof SOURCE_OWNERS) || 'opencode';
   const resolvedOwner = owner || SOURCE_OWNERS[resolvedSource];
   const list = models.map(model => qoderModelEntry(model, { idOf, labelOf }));
@@ -105,6 +106,7 @@ export function qoderProvider(models, baseUrl, key, { source, owner, idOf, label
     // provider 显示名按来源分流:DSH/墨坊分支各自传对了名,只有 Qoder 走这个
     // 共享函数且调用方不传——此前硬编码 OpenCode,日日新/AtomCode 的条目在
     // settings.json 里挂在 OpenCode 名下(Qoder UI 不展示该字段,仅排查时可见)。
+    // provider 显示名按来源分流(与 DSH/墨坊分支各自传的名同口径)。
     displayName: PROVIDER_NAMES[resolvedSource],
     [OWNER_FIELD]: resolvedOwner,
   };
@@ -128,6 +130,10 @@ export function mergeQoderProviders(document: Record<string, unknown>, provider:
     (error as Error & { code?: string }).code = 'QODER_ID_CONFLICT';
     throw error;
   }
+  const existing = providers[providerKey];
+  const selected = typeof existing?.model === 'string' ? existing.model : null;
+  const models = Array.isArray(provider.models) ? provider.models : [];
+  if (selected && models.some(model => model.model === selected)) provider = { ...provider, model: selected };
   kept[providerKey] = provider;
   return { ...document, providers: kept };
 }
@@ -155,7 +161,7 @@ export function inspectQoderProviders(document: Record<string, unknown>) {
 
 // 写入 Qoder 设置。models 为空 = 收摊，只摘这一路来源的 provider。
 // 规矩与墨坊一致：内容相同不写、写前备份、原子替换、写前再读一次防并发覆盖。
-export async function syncQoderProviders(models, baseUrl, key, { file, source = 'opencode', owner, allowEmpty = false, idOf, labelOf } = {}) {
+export async function syncQoderProviders(models: any[], baseUrl: string, key: string, { file, source = 'opencode', owner, allowEmpty = false, idOf, labelOf }: { file?: string, source?: string, owner?: string, allowEmpty?: boolean, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const resolvedSource = source as keyof typeof SOURCE_OWNERS;
   const resolvedOwner = owner || SOURCE_OWNERS[resolvedSource];
   const target = file || (await resolveQoderConfig()).file;

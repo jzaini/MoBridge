@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { OWNER as KERNEL_OWNER } from '@mofamily/kernel';
 import { parseDocument, isMap, isSeq } from 'yaml';
 import { atomicWrite, pruneBackups } from '../sync/sync.ts';
 
@@ -8,7 +9,7 @@ import { atomicWrite, pruneBackups } from '../sync/sync.ts';
 // 模型来源是 profile 里 cordis.patch.yml 的 llm-pi-ai 插件配置。
 // 它的 patch 语义是“按 id 整段替换 config”，所以必须把 provider 合并进
 // 已有的那一条，绝不能追加第二条 llm-pi-ai——那会把用户的其它 provider 整段顶掉。
-export const PROVIDER_ID = 'mobridge';
+export const PROVIDER_ID = KERNEL_OWNER.mobridge;
 export const ENTRY_ID = 'llm-pi-ai';
 const ENTRY_NAME = '@deepseek-ai/dsh-llm-pi-ai';
 const PATCH_HEADER = `# Your patch layer for this dsh profile, applied after every bundle layer:
@@ -26,7 +27,7 @@ const positive = value => Number.isInteger(value) && value > 0 ? value : null;
 //     写展示名商汤直接 404 model is not found(2026-11-27 用户实锤)。
 // 之前 dshModelEntry 不接收 idOf/labelOf,dshProvider 传了也被忽略——SN 直连条目
 // 的 id 错写成展示名,调用必 404;name 还硬编码 OC 前缀,SN 条目显示名也错挂。
-export function dshModelEntry(model, { idOf, labelOf } = {}) {
+export function dshModelEntry(model: any, { idOf, labelOf }: { idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const contextWindow = positive(model.context) ?? positive(model.input) ?? 262144;
   const maxTokens = positive(model.output) ?? 32768;
   return {
@@ -40,7 +41,7 @@ export function dshModelEntry(model, { idOf, labelOf } = {}) {
   };
 }
 
-export function dshProvider(models, endpoint, key, { displayName = '墨桥 · OpenCode', idOf, labelOf } = {}) {
+export function dshProvider(models: any[], endpoint: string, key: string, { displayName = '墨桥 · OpenCode', idOf, labelOf }: { displayName?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   return {
     displayName,
     api: 'openai-completions',
@@ -74,21 +75,23 @@ export async function listDshProfiles(home = locateDshHome()) {
   return profiles;
 }
 
-function entryMap(document) {
+function entryMap(document: any): any {
   const seq = document.contents;
   if (!isSeq(seq)) return null;
   return seq.items.find(item => isMap(item) && item.get('id') === ENTRY_ID) ?? null;
 }
 
-// provider 为 null 表示“摘掉自己的条目”。只删自己的 mobridge 键，
+// provider 为 null 表示“摘掉自己的条目”。只删传入 providerId 对应的键，
 // 用户写的其它 provider 一律原样保留；摘完变空的容器才顺手收掉。
-function removeProvider(document) {
+// 移除必须认 providerId：此前行参被忽略、写死删 mobridge，AC/SN 线条目永远
+// 摘不掉（面板报“配置未改动”），共存时还会误删 OpenCode 线（2026-11-30 用户实锤）。
+function removeProvider(document: any, providerId: string = PROVIDER_ID) {
   const entry = entryMap(document);
   if (!entry) return document;
   const config = entry.get('config');
   const providers = isMap(config) ? config.get('providers') : null;
-  if (!isMap(providers) || !providers.has(PROVIDER_ID)) return document;
-  providers.delete(PROVIDER_ID);
+  if (!isMap(providers) || !providers.has(providerId)) return document;
+  providers.delete(providerId);
   if (providers.items.length === 0) config.delete('providers');
   if (isMap(config) && config.items.length === 0) entry.delete('config');
   if (entry.items.length <= 2 && !entry.has('config')) {
@@ -99,7 +102,7 @@ function removeProvider(document) {
   return document;
 }
 
-function addProvider(document, provider, providerId) {
+function addProvider(document: any, provider: any, providerId: string) {
   let entry = entryMap(document);
   if (!entry) {
     // `[]` 与空文档都按块状风格补：默认的流式写法（`[ { … } ]`）人能读但没人愿意维护。
@@ -116,17 +119,20 @@ function addProvider(document, provider, providerId) {
 
 // 纯文本进、纯文本出：解析用 yaml 的文档模型（保留注释与既有排版），
 // 空文件、只有注释、`[]` 三种起步形态都能收敛到同一个结构。
-export function renderPatch(text, provider, providerId = PROVIDER_ID) {
+export function renderPatch(text: any, provider: any, providerId: string = PROVIDER_ID) {
   const source = text?.trim() ? text : PATCH_HEADER + '[]\n';
   const document = parseDocument(source, { keepSourceTokens: true });
   if (document.errors.length) throw new Error(`DSH 配置不是可解析的 YAML：${document.errors[0].message}`);
+  if (provider === null && document.contents === null) return String(source);
+  if (document.contents !== null && !isSeq(document.contents))
+    throw new Error('DSH 配置顶层必须是 YAML 数组；为避免覆盖现有配置，已停止写入');
   const next = provider === null ? removeProvider(document, providerId) : addProvider(document, provider, providerId);
   // 不按 80 列折行：Bearer 口令被折成两行虽然 YAML 解析等价，
   // 但人看一眼会以为配置坏了，也容易被别的工具按行处理坏。
   return next.toString({ lineWidth: 0 });
 }
 
-export function providerSummary(provider) {
+export function providerSummary(provider: any) {
   return provider?.models?.length ?? 0;
 }
 
@@ -142,41 +148,57 @@ export function ownedProviderIds(text: string | null) {
     const config = entry.get('config');
     const providers = isMap(config) ? config.get('providers') : null;
     if (!isMap(providers)) return [];
-    return providers.items.map(item => String(item.key)).filter(id => id.startsWith(PROVIDER_ID));
+    return providers.items.map(item => String(item.key)).filter(id => id === PROVIDER_ID || id.startsWith(`${PROVIDER_ID}-`));
   } catch { return []; }
 }
 
 // 写入所有 DSH profile。models 为空 = 收摊，只摘自己的条目。
 // 与 WorkBuddy 的 syncModels 保持同一套规矩：内容相同不写、写前备份、原子替换。
-export async function syncDshProvider(profiles, models, endpoint, key, { allowEmpty = false, providerId = PROVIDER_ID, displayName = '墨桥 · OpenCode', idOf, labelOf } = {}) {
+export async function syncDshProvider(profiles: any[], models: any[], endpoint: string, key: string, { allowEmpty = false, providerId = PROVIDER_ID, displayName = '墨桥 · OpenCode', idOf, labelOf }: { allowEmpty?: boolean, providerId?: string, displayName?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   if (!profiles.length) throw new Error('未检测到 DSH profile；请先启动一次 DeepSeek Harness（~/.dsh/profiles）');
   if (!models.length && !allowEmpty) throw new Error('Empty model discovery; existing DSH configuration preserved');
   const provider = models.length ? dshProvider(models, endpoint, key, { displayName, idOf, labelOf }) : null;
   let changed = false;
   const touched = [];
-  for (const profile of profiles) {
-    const old = await fs.readFile(profile.patchFile, 'utf8').catch(error => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
-    if (old === null && provider === null) continue;
-    let next;
-    try { next = renderPatch(old ?? '', provider, providerId); }
-    catch (error) { throw new Error(`${profile.name}：${error.message}`); }
-    if (next === (old ?? '')) continue;
-    const current = await fs.readFile(profile.patchFile, 'utf8').catch(error => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
-    if (current !== old) throw new Error(`${profile.name} 的 DSH 配置在写入过程中被修改，请重试`);
-    if (old !== null) {
-      const backup = `${profile.patchFile}.mobridge-${Date.now()}.bak`;
-      await fs.writeFile(backup, old, { mode: 0o600, flag: 'wx' });
-      await pruneBackups(profile.patchFile);
+  const written: Array<{ file: string, old: string | null, next: string }> = [];
+  try {
+    for (const profile of profiles) {
+      const old = await fs.readFile(profile.patchFile, 'utf8').catch((error: { code?: string }) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (old === null && provider === null) continue;
+      let next;
+      try { next = renderPatch(old ?? '', provider, providerId); }
+      catch (error) { throw new Error(`${profile.name}：${(error as Error).message}`); }
+      if (next === (old ?? '')) continue;
+      const current = await fs.readFile(profile.patchFile, 'utf8').catch((error: { code?: string }) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (current !== old) throw new Error(`${profile.name} 的 DSH 配置在写入过程中被修改，请重试`);
+      if (old !== null) {
+        const backup = `${profile.patchFile}.mobridge-${Date.now()}.bak`;
+        await fs.writeFile(backup, old, { mode: 0o600, flag: 'wx' });
+        await pruneBackups(profile.patchFile);
+      }
+      await atomicWrite(profile.patchFile, next);
+      written.push({ file: profile.patchFile, old, next });
+      changed = true;
+      touched.push(profile.name);
     }
-    await atomicWrite(profile.patchFile, next);
-    changed = true;
-    touched.push(profile.name);
+  } catch (error: any) {
+    const rollbackErrors: string[] = [];
+    for (const item of written.reverse()) {
+      try {
+        const current = await fs.readFile(item.file, 'utf8');
+        if (current !== item.next) throw new Error('文件已被其它进程修改');
+        if (item.old === null) await fs.unlink(item.file);
+        else await atomicWrite(item.file, item.old);
+      } catch (rollbackError: any) { rollbackErrors.push(`${path.basename(path.dirname(item.file))}：${rollbackError.message}`); }
+    }
+    if (rollbackErrors.length) throw new Error(`${error.message}；部分 profile 回滚失败（${rollbackErrors.join('；')}），请从同名 .bak 备份恢复`);
+    throw error;
   }
   return { changed, count: providerSummary(provider), profiles: touched, target: 'dsh' };
 }

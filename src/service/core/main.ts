@@ -2,7 +2,10 @@ import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { OWNER as KERNEL_OWNER, newToken } from '@mofamily/kernel';
+import { startFamilyRegistry, ensureFamilyToken } from './family.ts';
+import { probeRound } from './probe-round.ts';
 import { resolveModelsFile, validateModelsFile } from '../config/workbuddy-config.ts';
 import { searchConfig, windowsSearchRoots } from '../config/config-finder.ts';
 import { dataDirectory } from './platform.ts';
@@ -25,7 +28,7 @@ import {
 } from '../config/target-paths.ts';
 import { SOURCE_OWNERS } from '../sync/sync.ts';
 import {
-  allModels as snModels, readKey as snReadKey, saveKey as snSaveKey, clearKey as snClearKey,
+  allModels as snModels, chatModels as snChatModels, readKey as snReadKey, saveKey as snSaveKey, clearKey as snClearKey,
   maskKey as snMaskKey, readApiBase as snReadApiBase, saveApiBase as snSaveApiBase,
   readSelection as snReadSelection, saveSelection as snSaveSelection,
   API_BASE as SN_API_BASE, DEFAULT_PROBE_MODEL as SN_PROBE_MODEL,
@@ -53,12 +56,12 @@ await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
 // 设置必须在监听之前读：端口本身就是一个用户可改的项（见 domain/settings.ts）。
 // 优先级：环境变量（主进程按设置算好后传下来）> settings.json > 默认值。
 const settingsFile = path.join(dataDir, 'settings.json');
-let settings = {};
+let settings: any = {};
 try { settings = JSON.parse(await fs.readFile(settingsFile, 'utf8')); } catch {}
 // 可配置项：从 settings.json 里读出来单独归一化一份。settings 留着当"整份配置"，
 // 它是磁盘上真实的内容（还带着 target / excludedModels 这些）；serviceSettings 只装
 // 用户能在设置面板里改的那几个旋钮，读写都走 normalizer，不会被脏数据带偏。
-let serviceSettings = normalizeSettings(settings);
+let serviceSettings: any = normalizeSettings(settings);
 // 墨镜账本上报器（T1.4）：isEnabled 走活回调——面板改 ledgerEnabled 即时生效，不用重启。
 const ledgerHook = createLedgerHook({ isEnabled: () => serviceSettings.ledgerEnabled !== false });
 const port = Number(process.env.MOBRIDGE_PORT || serviceSettings.port);
@@ -71,13 +74,16 @@ await fs.writeFile(lockFile, String(process.pid), { mode: 0o600 });
 const tokenFile = path.join(dataDir, 'api-key');
 let key;
 try { key = (await fs.readFile(tokenFile, 'utf8')).trim(); }
-catch (e) { if (e.code !== 'ENOENT') throw e; key = randomBytes(32).toString('hex'); await fs.writeFile(tokenFile, key, { flag: 'wx', mode: 0o600 }); }
+catch (e: any) { if (e.code !== 'ENOENT') throw e; key = newToken(); await fs.writeFile(tokenFile, key, { flag: 'wx', mode: 0o600 }); }
+// familyCall 统一从 <manifest.dataDir>/token 读 Bearer；保留 api-key 兼容既有客户端。
+await ensureFamilyToken(dataDir, key);
+let familyRegistry: Awaited<ReturnType<typeof startFamilyRegistry>> | undefined;
 const endpoint = `http://127.0.0.1:${port}/v1`;
 let models = [], runtime, binary, stopping = false, refreshing;
 // 启动期解析的系统代理环境：OpenCode 运行时的按需下载（ensureRuntime）要复用，
 // 不能只在 boot 局部——否则运行时缺失时第一次下载拿不到代理配置。
 let startupProxyEnv: Record<string, string> | undefined;
-let previous = {};
+let previous: any = {};
 try { previous = JSON.parse(await fs.readFile(path.join(dataDir, 'status.json'), 'utf8')); } catch {}
 // 写入目标：WorkBuddy 的 models.json、DSH 各 profile 的 cordis.patch.yml，
 // 或墨坊 config.json 里的一条 provider。同一时间只认一个目标，
@@ -115,7 +121,7 @@ const traeAttachment = () => ({
 // 所以这里只管三件事：Key 存哪、真实可用性怎么量、勾选写进哪个目标。
 let snKey = await snReadKey(dataDir);
 let snBase = await snReadApiBase(dataDir);
-let snSelection = await snReadSelection(dataDir) ?? snModels().map(model => model.upstream);
+let snSelection = await snReadSelection(dataDir) ?? snChatModels().map(model => model.upstream);
 let snValidation: Awaited<ReturnType<typeof snValidate>> & { time?: string } | null = null;
 // 上一轮的鉴权结论留在 status.json 里：Key 没变（掩码一致）就沿用，
 // 别让每次重启把「已通过」打成「未验证」。Key 变过就当没验过，等页面自动补验。
@@ -152,7 +158,7 @@ let acModelProbe: Record<string, { ok: boolean, reason: 'ok' | 'rejected' | 'inc
 let acProbedAt = 0;
 const acSnapshot = () => ({
   installed: acFound.installed, version: acFound.version, binary: acFound.path,
-  loggedIn: !!acToken() && acCatalog.source === 'live',
+  loggedIn: !!acToken(),
   account: accountInfo(acAuth.values, acAuth.mtimeMs),
   models: acModels().map(model => ({ id: model.id, upstream: model.upstream, name: model.name, context: model.context, images: model.images, levels: model.levels })),
   selection: acSelection,
@@ -177,12 +183,12 @@ const OWNERS = Object.values(SOURCE_OWNERS);
 // WorkBuddy 靠条目的 owner 字段分家，DSH / 墨坊 靠 provider id 前缀：mobridge、
 // mobridge-atomcode、mobridge-sensenova——前缀匹配要给长的优先，否则 atomcode 会被记到 opencode 头上。
 const PROVIDER_PREFIX: Record<keyof typeof SOURCE_OWNERS, string> = {
-  opencode: 'mobridge',
-  atomcode: 'mobridge-atomcode',
-  sensenova: 'mobridge-sensenova',
+  opencode: KERNEL_OWNER.mobridge,
+  atomcode: `${KERNEL_OWNER.mobridge}-atomcode`,
+  sensenova: `${KERNEL_OWNER.mobridge}-sensenova`,
 };
 function emptySourceCounts() {
-  const counts = {};
+  const counts: Record<string, any> = {};
   for (const key of Object.keys(SOURCE_OWNERS)) counts[key] = { count: 0, ids: [] };
   return counts;
 }
@@ -197,7 +203,7 @@ function countByProvider(ids: string[]) {
   return counts;
 }
 async function inspectTargets() {
-  const report = {};
+  const report: any = {};
   // WorkBuddy：models.json 里的条目按 owner 标记认领。
   // ids 一起带出来：面板要能说清"到底写了哪几个模型"，而不是只给个数字。
   if (modelsFile) {
@@ -215,7 +221,7 @@ async function inspectTargets() {
         if (id) sources[hit[0]].ids.push(id);
       }
       report.workbuddy = { available: true, file: modelsFile, owned: owned.length, sources, ids: owned.map(entry => String(entry.id || entry.name || '')).filter(Boolean) };
-    } catch (error) {
+    } catch (error: any) {
       report.workbuddy = { available: false, file: modelsFile, owned: 0, sources: emptySourceCounts(), ids: [], note: error.message };
     }
   } else report.workbuddy = { available: false, file: null, owned: 0, sources: emptySourceCounts(), ids: [], note: '尚未定位 models.json' };
@@ -229,7 +235,10 @@ async function inspectTargets() {
   report.dsh = { available: dshProfiles.length > 0, profiles: dshProfiles.map(profile => profile.name), owned: dshIds.length, sources: countByProvider(dshIds), ids: dshIds, note: dshProfiles.length ? null : '未检测到 DSH profile' };
   // 墨坊：providers 数组里数带我们前缀的 id。
   mofangInfo = await describeMofang(mofangOptions());
-  const mofangIds = (mofangInfo.providers || []).filter(id => String(id).startsWith('mobridge')).map(String);
+  const mofangIds = (mofangInfo.providers || []).filter(id => {
+    const value = String(id);
+    return value === KERNEL_OWNER.mobridge || value.startsWith(`${KERNEL_OWNER.mobridge}-`);
+  }).map(String);
   report.mofang = {
     available: mofangInfo.exists, file: mofangInfo.file,
     owned: mofangIds.length,
@@ -248,7 +257,7 @@ async function inspectTargets() {
 // Qoder 体检的呈现：sources 直接来自 describeQoder（按 provider 内的 owner 分家）。
 function qoderReport(info) {
   const sources = emptySourceCounts();
-  for (const [source, slice] of Object.entries(info.sources || {})) {
+  for (const [source, slice] of Object.entries(info.sources || {}) as Array<[string, any]>) {
     if (!sources[source]) continue;
     sources[source].count = slice.count;
     sources[source].ids = slice.ids;
@@ -257,14 +266,14 @@ function qoderReport(info) {
     available: info.exists === true, file: info.file,
     owned: info.ownedModels ?? 0,
     sources,
-    ids: Object.values(info.sources || {}).flatMap(slice => slice.ids),
+    ids: Object.values(info.sources || {} as Record<string, any>).flatMap((slice: any) => slice.ids),
     note: info.exists ? (info.error ?? null) : '未检测到 Qoder 设置（~/.qoder-cn/settings.json）',
   };
 }
 // Trae 体检的呈现：sources 直接来自 describeTrae（按 display_name 去重）。
 function traeReport(info) {
   const sources = emptySourceCounts();
-  for (const [source, slice] of Object.entries(info.sources || {})) {
+  for (const [source, slice] of Object.entries(info.sources || {}) as Array<[string, any]>) {
     if (!sources[source]) continue;
     sources[source].count = slice.count;
     sources[source].ids = slice.ids;
@@ -273,7 +282,7 @@ function traeReport(info) {
     available: info.exists === true, file: info.file,
     owned: info.owned ?? 0,
     sources,
-    ids: Object.values(info.sources || {}).flatMap(slice => slice.ids),
+    ids: Object.values(info.sources || {} as Record<string, any>).flatMap((slice: any) => slice.ids),
     note: info.exists ? (info.error ?? null) : '未检测到 Trae 数据库（%APPDATA%/Trae CN）',
   };
 }
@@ -281,7 +290,7 @@ async function refreshTargets() {
   try {
     const targets = await inspectTargets();
     update({ targets, targetPaths: await describeTargetPaths() });
-  } catch (error) { log.write(`${new Date().toISOString()} 目标体检失败：${error.message}\n`); }
+  } catch (error: any) { log.write(`${new Date().toISOString()} 目标体检失败：${error.message}\n`); }
 }
 
 let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: process.env.MOBRIDGE_VERSION || '0.2.1', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, targets: {}, settings: serviceSettings, cacheEntries: 0, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment(), sensenova: snSnapshot(), atomcode: acSnapshot() };
@@ -373,39 +382,64 @@ async function describeTargetPaths() {
 }
 update({ targetPaths: await describeTargetPaths() });
 
-// 换路径前，旧位置里墨桥写过的条目必须摘掉（三路来源都摘），
-// 否则用户会在旧配置里留下一堆指向本机转发口的死条目。
-async function cleanupOldPaths(targets: TargetKey[]) {
-  await syncWrites; // 等排队中的写入落完，避免刚清完又被写回去
-  for (const target of targets) {
-    for (const [source, owner] of Object.entries(SOURCE_OWNERS) as Array<[keyof typeof SOURCE_OWNERS, string]>) {
-      const providerId = PROVIDER_PREFIX[source];
-      try {
-        if (target === 'workbuddy') {
-          if (!modelsFile || !(await fs.stat(modelsFile).catch(() => null))) continue;
-          await syncModels(modelsFile, [], '', '', { owner, allowEmpty: true, requireExisting: false });
-        } else if (target === 'dsh') {
-          if (!dshProfiles.length) continue;
-          await syncDshProvider(dshProfiles, [], '', '', { providerId, allowEmpty: true });
-        } else if (target === 'mofang') {
-          const { file, exists } = await resolveMofangConfig(mofangOptions());
-          if (!exists) continue;
-          await syncMofangProvider([], '', '', { file, allowEmpty: true, providerId, owner });
-        } else if (target === 'qoder') {
-          const { file, exists } = await resolveQoderConfig(qoderOptions());
-          if (!exists) continue;
-          await syncQoderProviders([], '', '', { file, source, owner, allowEmpty: true });
-        } else if (target === 'trae') {
-          const { file, exists } = await resolveTraeState(traeOptions());
-          if (!exists) continue;
-          await syncTraeModels([], '', '', { file, owner, allowEmpty: true });
-        }
-      } catch (error) {
-        // 旧位置可能已被用户删掉：清不掉不是致命错，但要留痕，不能假装成功。
-        log.write(`${new Date().toISOString()} 清理旧写入位置失败（${target}/${source}）：${error.message}\n`);
-      }
-    }
+// 换路径或切目标前先留存原始字节；任一步失败都能把本次操作触及的文件恢复原样。
+async function snapshotFiles(files: string[]) {
+  return Promise.all([...new Set(files)].map(async file => ({ file, bytes: await fs.readFile(file).catch(() => null) })));
+}
+async function restoreFiles(snapshots: Array<{ file: string, bytes: Buffer | null }>) {
+  const failures: string[] = [];
+  for (const { file, bytes } of snapshots.reverse()) {
+    try {
+      if (bytes === null) await fs.unlink(file).catch((error: { code?: string }) => { if (error.code !== 'ENOENT') throw error; });
+      else await atomicWrite(file, bytes);
+    } catch (error: any) { failures.push(`${file}：${error.message}`); }
   }
+  if (failures.length) throw new Error(`配置回滚失败：${failures.join('；')}`);
+}
+async function snapshotTarget(target: TargetKey, nextSettings = settings) {
+  let files: string[] = [];
+  if (target === 'workbuddy') {
+    const saved = nextSettings.workBuddyModelsFile as string | undefined;
+    const file = saved
+      ? (process.platform === 'win32' ? await validateModelsFile(path.resolve(saved)) : path.resolve(saved))
+      : (process.platform === 'win32' ? await resolveModelsFile({})
+        : (process.env.MOBRIDGE_MODELS_FILE || path.join(os.homedir(), '.workbuddy/models.json')));
+    files = file ? [file] : [];
+  } else if (target === 'dsh') {
+    files = (await listDshProfiles(locateDshHome({ saved: nextSettings.dshHome as string | undefined }))).map(profile => profile.patchFile);
+  } else if (target === 'mofang') files = [(await resolveMofangConfig({ savedFile: nextSettings.mofangConfigFile as string | undefined })).file];
+  else if (target === 'qoder') files = [(await resolveQoderConfig({ savedFile: nextSettings.qoderConfigFile as string | undefined })).file];
+  else {
+    const { file } = await resolveTraeState({ savedFile: nextSettings.traeStateFile as string | undefined });
+    files = [file, `${file}-wal`, `${file}-shm`];
+  }
+  return snapshotFiles(files);
+}
+function sameConfigFile(left: string, right: string) {
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+async function writeAllSources(target: TargetKey, empty = false) {
+  const published = empty ? [] : publishedModels().filter(model => !(settings.excludedModels || []).includes(model.id));
+  const atomcode = empty ? [] : acModels().filter(model => acSelection.includes(model.upstream) && acModelProbe[model.upstream]?.reason !== 'rejected');
+  const sensenova = empty ? [] : snModels().filter(model => snSelection.includes(model.upstream) && model.chatProbe !== false);
+  if (!empty && target === 'trae' && [...published, ...atomcode, ...sensenova].length)
+    throw new Error('Trae 仅支持引导式接入，无法自动迁移模型；请关闭「切换目标时迁移配置」后切换，或先清空勾选');
+  return {
+    opencode: await writePublished(target, published),
+    atomcode: await writeAtomcode(target, atomcode),
+    sensenova: await writeSensenova(target, sensenova),
+  };
+}
+function queueConfigWrite<T>(work: () => Promise<T>): Promise<T> {
+  const result = syncWrites.then(work);
+  syncWrites = result.then(() => {}, () => {});
+  return result;
+}
+
+// 换路径前，旧位置里墨桥写过的条目必须摘掉（三路来源都摘），
+// 否则用户会在旧配置里留下一堆指向本机转发口的死条目。失败必须上抛，由迁移事务回滚。
+async function cleanupOldPaths(targets: TargetKey[]) {
+  for (const target of targets) await writeAllSources(target, true);
 }
 
 // 用「即将落盘」的设置更新运行时路径，落盘失败时由调用方回滚这份快照。
@@ -458,22 +492,21 @@ async function writePublished(target, published) {
 }
 
 // 导入的写操作也串行化：两次并发写入会把同一份配置写乱。
-function syncPublished(published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id))) {
-  syncWrites = syncWrites.then(async () => {
+function syncPublished(published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id))): Promise<any> {
+  return queueConfigWrite(async () => {
     let sync;
     const active = state.target || 'workbuddy';
     if (process.env.MOBRIDGE_NO_SYNC === '1') sync = { skipped: true, count: published.length, target: active };
     else {
       try { sync = await writePublished(active, published); }
-      catch (e) { sync = { error: e.message, target: active }; }
+      catch (e: any) { sync = { error: e.message, target: active }; }
     }
     update({ sync: { ...sync, time: new Date().toISOString() } });
     await refreshTargets();
     return sync;
   });
-  return syncWrites;
 }
-async function record(model, ok, error, status, code, durationMs, source = 'request', chatOnly = source === 'request' && state.modelResults[model]?.chatOnly === true, meta = {}) {
+async function record(model, ok, error, status, code, durationMs, source = 'request', chatOnly = source === 'request' && state.modelResults[model]?.chatOnly === true, meta: any = {}) {
   if (stopping) return;
   const result = withRequestMeta({ model, ...modelResult(ok, error, status, code), durationMs, source, chatOnly }, meta);
   // 墨镜账本（T1.4）：只记转发口真实调用（探测流量不进账本）。fire-and-forget，
@@ -637,7 +670,7 @@ async function probeOneModel(model, signal = probeAbort.signal) {
         const chatBudget = Math.max(5000, Math.min(30000, Math.round(timeoutMs / 2)));
         await runtime.backend.complete(prepare({ model: model.id, messages: [{ role: 'user', content: 'Reply only OK.' }] }, [chatModel]), AbortSignal.any([signal, AbortSignal.timeout(chatBudget)]));
         await record(model.id, true, '工具转换不兼容：' + e.message, undefined, 'chat_only', elapsed(), 'probe', true);
-      } catch (chatError) {
+      } catch (chatError: any) {
         if (!stopping) await record(model.id, false, chatError.message, chatError.status, chatError.code, elapsed(), 'probe');
       }
     } else if (!stopping) await record(model.id, false, e.name === 'TimeoutError' ? 'Model probe timed out' : e.message, e.status, e.code, elapsed(), 'probe', undefined, meta);
@@ -720,12 +753,11 @@ function startProbes(modelID, reveal = false, autoImport = false, { force = fals
     } finally {
       probing = false;
       activeProbeScopes.delete(scope);
-      // 收尾时把 total/done 都定格在满格：页面的进度条读的是这两个数，
-      // 留空会让它在"已完成"的瞬间跳回 0/N。
-      update({ probe: { running: false, current: null, active: [], pending: [], total: planned, done: planned }, cacheEntries: probeCache.size() });
+      // 停止检测时未执行的模型仍留在 pending，done 必须按真实完成数收尾。
+      update({ probe: { running: false, current: null, active: [], pending: [...pending], total: planned, done: Math.max(0, planned - pending.length) }, cacheEntries: probeCache.size() });
     }
   })().catch(e => console.error('Model detection failed:', e.message));
-  return { started: true, reused, probing: planned };
+  return probeRound({ reused, probing: planned }, probeTask);
 }
 
 function watchRuntime(current) {
@@ -830,7 +862,7 @@ async function refresh(restartRuntime = false, useSystemProxy = state.useSystemP
     return { count: models.length };
   })();
   try { return await refreshing; }
-  catch (e) {
+  catch (e: any) {
     if (background) { if (!stopping) update({ message: `模型清单后台读取失败：${e.message}` }); return { count: 0 }; }
     if (!stopping) update({ phase: 'error', message: `读取失败：${e.message}` });
     throw e;
@@ -866,7 +898,7 @@ async function findConfig(afterProbe = false) {
       const result = await searchConfig(runtime.backend, usableModels(), await windowsSearchRoots(os.homedir()), probeAbort.signal);
       if (!stopping) update({ configSearch: { running: false, ...result }, message: '运行中' });
       return result;
-    } catch (error) {
+    } catch (error: any) {
       if (!stopping) update({ configSearch: { running: false, candidates: [], errors: [error.message] } });
       throw error;
     }
@@ -932,14 +964,7 @@ async function importModels(selectedFile) {
   }
   if (selectedFile !== undefined) {
     await validateModelsFile(selectedFile);
-    // 换配置文件之前，先从旧文件里摘掉自己的条目——不然它们会永远留在那儿没人认领。
-    if (modelsFile && modelsFile !== selectedFile && await fs.stat(modelsFile).catch(e => { if (e.code === 'ENOENT') return null; throw e; })) {
-      const cleanup = await syncPublished([]);
-      if (cleanup.error) throw new Error(cleanup.error);
-    }
-    const nextSettings = { ...settings, workBuddyModelsFile: selectedFile };
-    await atomicWrite(settingsFile, JSON.stringify(nextSettings));
-    settings = nextSettings; modelsFile = selectedFile; update({ modelsFile });
+    await saveSettings({ workBuddyModelsFile: selectedFile });
   }
   const sync = await syncPublished();
   if (sync.error) throw new Error(sync.error);
@@ -952,25 +977,31 @@ async function importModels(selectedFile) {
 // 每一步只摘该渠道 owner 标记的条目(用户手写的配置永远不动);单组合失败不中断,
 // 失败原因进 summary(比如某渠道没配 Key,本来就没写过条目)。
 async function removeAllWrites() {
-  const summary: Array<Record<string, unknown>> = [];
-  const channels: Array<[string, (t: string) => Promise<Record<string, unknown>>]> = [
-    ['opencode', t => writePublished(t, [])],
-    ['atomcode', t => writeAtomcode(t, [])],
-    ['sensenova', t => writeSensenova(t, [])],
-  ];
-  for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae']) {
-    for (const [channel, write] of channels) {
-      try { summary.push({ channel, target, ...(await write(target)) }); }
-      catch (e) { summary.push({ channel, target, skipped: (e as Error).message.slice(0, 120) }); }
+  return queueConfigWrite(async () => {
+    const summary: Array<Record<string, unknown>> = [];
+    const channels: Array<[string, (t: string) => Promise<Record<string, unknown>>]> = [
+      ['opencode', t => writePublished(t, [])],
+      ['atomcode', t => writeAtomcode(t, [])],
+      ['sensenova', t => writeSensenova(t, [])],
+    ];
+    for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae']) {
+      for (const [channel, write] of channels) {
+        try { summary.push({ channel, target, ...(await write(target)) }); }
+        catch (error: any) {
+          log.write(`${new Date().toISOString()} 移除全部失败 ${channel}/${target}：${error.message}\n`);
+          summary.push({ channel, target, skipped: error.message.slice(0, 120) });
+        }
+      }
     }
-  }
-  // 条目已全清，渠道侧的「上次写入」记忆一并作废并显式推送——
-  // snLastWrite 只在 snImport/snRemove 里置空，这条批量路径不推的话，
-  // 日日新页的写入徽标会残留旧值（S-27 同款「改了内存没推」）。
-  snLastWrite = null;
-  update({ sensenova: snSnapshot(), atomcode: acSnapshot() });
-  await refreshTargets();
-  return { ok: true, summary };
+    // 条目已全清，渠道侧的「上次写入」记忆一并作废并显式推送——
+    // snLastWrite 只在 snImport/snRemove 里置空，这条批量路径不推的话，
+    // 日日新页的写入徽标会残留旧值（S-27 同款「改了内存没推」）。
+    snLastWrite = null;
+    update({ sensenova: snSnapshot(), atomcode: acSnapshot() });
+    await refreshTargets();
+    const failed = summary.filter(row => row.skipped);
+    return { ok: failed.length === 0, summary, failed: failed.length };
+  });
 }
 async function removeImported() {
   const sync = await syncPublished([]);
@@ -995,6 +1026,24 @@ async function acSyncState() {
   update({ atomcode: acSnapshot() });
   return acSnapshot();
 }
+type AcProbeResults = Record<string, { ok: boolean, reason: 'ok' | 'rejected' | 'inconclusive', detail: string | null }>;
+let acActiveProbe: { generation: number, abort: AbortController, task: Promise<AcProbeResults> } | null = null;
+let acProbeGeneration = 0;
+async function startAcProbe(models: Array<{ upstream: string }>, onProgress?: (done: number, total: number) => void) {
+  if (acActiveProbe) {
+    acActiveProbe.abort.abort();
+    await acActiveProbe.task;
+  }
+  const generation = ++acProbeGeneration;
+  const abort = new AbortController();
+  activeProbeScopes.add(abort);
+  const round: { generation: number, abort: AbortController, task: Promise<AcProbeResults> } = { generation, abort, task: null as unknown as Promise<AcProbeResults> };
+  round.task = acProbeModels(models, abort.signal, onProgress)
+    .catch(error => { log.write(`${new Date().toISOString()} AtomCode 探测失败：${error.message}\n`); return {}; })
+    .finally(() => { activeProbeScopes.delete(abort); if (acActiveProbe === round) acActiveProbe = null; });
+  acActiveProbe = round;
+  return await round.task;
+}
 async function acRefreshCatalog(force = false) {
   acCatalog = await acLoadCatalog(acToken(), { force, home: atomcodeHome() });
   const known = acModels().map(model => model.upstream);
@@ -1005,18 +1054,26 @@ async function acRefreshCatalog(force = false) {
   // 已登录但目录拿不到（离线快照）时也照测——转发口只认网关的路由表，目录来源无所谓。
   if (acToken() && acModels().length && (force || Date.now() - acProbedAt > AC_PROBE_TTL_MS || known.some(id => !(id in acModelProbe)))) {
     probeStop.ac = false;
-    const scope = beginProbeScope();
     // 探测兜底 90 秒：daemon 慢/目录拉取慢时整轮探测会被拖进分钟级，登录后的
     // "加载中"就是这么来的。超时先按"不下结论"返回，探测在后台继续、完成时补推。
-    const probeTask = acProbeModels(acModels(), scope.signal).then(r => ({ r, timedOut: false })).catch(() => ({ r: {} as typeof acModelProbe, timedOut: false }));
-    probeTask.finally(() => activeProbeScopes.delete(scope));
-    const timeoutTask = new Promise<{ r: typeof acModelProbe, timedOut: boolean }>(resolve => {
-      setTimeout(() => resolve({ r: {} as typeof acModelProbe, timedOut: true }), 90000);
+    const generation = acProbeGeneration + 1;
+    const probeTask = startAcProbe(acModels());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutTask = new Promise<{ r: AcProbeResults | null, timedOut: boolean }>(resolve => {
+      timer = setTimeout(() => resolve({ r: null, timedOut: true }), 90000);
     });
-    const { r, timedOut } = await Promise.race([probeTask, timeoutTask]);
-    acModelProbe = r;
-    acProbedAt = Date.now();
-    if (timedOut) probeTask.then(({ r: late }) => { acModelProbe = { ...acModelProbe, ...late }; update({ atomcode: acSnapshot() }); });
+    const { r, timedOut } = await Promise.race([probeTask.then(r => ({ r, timedOut: false })), timeoutTask]);
+    if (timer) clearTimeout(timer);
+    if (!timedOut) {
+      acModelProbe = { ...acModelProbe, ...r };
+      acProbedAt = Date.now();
+    }
+    if (timedOut) probeTask.then(r => {
+      if (generation !== acProbeGeneration) return;
+      acModelProbe = { ...acModelProbe, ...r };
+      acProbedAt = Date.now();
+      update({ atomcode: acSnapshot() });
+    });
     const rejected = known.filter(id => acModelProbe[id]?.reason === 'rejected');
     if (rejected.length) log.write(`${new Date().toISOString()} AtomCode 模型可用性探测：${rejected.join('、')} 被上游拒绝，已从可写入清单剔除\n`);
   }
@@ -1117,8 +1174,8 @@ const acProbeModels = async (models: Array<{ upstream: string }>, signal?: Abort
     acLastProbeVia = 'gateway';
     // gateway 兜底路径同样推 N/M 进度（此前只有 daemon 路径有——AC 检测曾出现孤零零的耗时）
     return probePlanModels(acGateway.gateway, acToken() ?? '', models, {
-      signal: signal ?? null,
-      onProgress: (done, total) => update({ atomcode: { ...acSnapshot(), probeProgress: { done, total, concurrency: models.length } } }),
+      signal: signal ?? null, concurrency: probeConcurrency(),
+      onProgress: (done, total) => update({ atomcode: { ...acSnapshot(), probeProgress: { done, total, concurrency: Math.min(probeConcurrency(), models.length) } } }),
     });
   }
   acLastProbeVia = 'daemon';
@@ -1150,7 +1207,8 @@ const acProbeModels = async (models: Array<{ upstream: string }>, signal?: Abort
       if (/OK/i.test(text)) { results[model.upstream] = { ok: true, reason: 'ok', detail: null }; return; }
       // 有真实回复但没按哨兵词答：模型确实路由到了，按可用对待
       results[model.upstream] = { ok: true, reason: 'ok', detail: null };
-    } catch (error) {
+    } catch (error: any) {
+      if (signal?.aborted || probeStop.ac) return;
       const message = String((error as Error).message || '');
       // 服务端明确拒绝（权益/模型名不存在）→ 拒绝；其余按网络类故障不下结论
       if (/not enabled|Invalid model|not found/i.test(message))
@@ -1162,23 +1220,24 @@ const acProbeModels = async (models: Array<{ upstream: string }>, signal?: Abort
   return results;
 };
 async function writeAtomcode(target, models) {
-  if (!acBridge) throw new Error('AtomCode 转发口未启动，请重启服务后重试');
-  const endpoint = `${acBridge.endpoint}/v1`;
+  const endpoint = models.length && !acBridge ? '' : `${acBridge?.endpoint || ''}/v1`;
+  const bridgeKey = acBridge?.key || '';
+  if (models.length && !acBridge) throw new Error('AtomCode 转发口未启动，请重启服务后重试');
   if (target === 'dsh')
-    return syncDshProvider(dshProfiles, models, endpoint, acBridge.key, {
-      allowEmpty: true, providerId: 'mobridge-atomcode', displayName: '墨桥 · AtomCode', ...acClient,
+    return syncDshProvider(dshProfiles, models, endpoint, bridgeKey, {
+      allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-atomcode`, displayName: '墨桥 · AtomCode', ...acClient,
     });
   if (target === 'mofang') {
     mofangInfo = await describeMofang(mofangOptions());
     const { file } = await resolveMofangConfig(mofangOptions());
-    return syncMofangProvider(models, endpoint, acBridge.key, {
-      file, allowEmpty: true, providerId: 'mobridge-atomcode',
+    return syncMofangProvider(models, endpoint, bridgeKey, {
+      file, allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-atomcode`,
       owner: SOURCE_OWNERS.atomcode, name: '墨桥 · AtomCode', ...acClient,
     });
   }
   if (target === 'qoder') {
     const { file } = await resolveQoderConfig(qoderOptions());
-    return syncQoderProviders(models, endpoint, acBridge.key, {
+    return syncQoderProviders(models, endpoint, bridgeKey, {
       file, allowEmpty: true, source: 'atomcode', owner: SOURCE_OWNERS.atomcode, ...acClient,
     });
   }
@@ -1189,27 +1248,31 @@ async function writeAtomcode(target, models) {
     return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.atomcode });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
-  return syncModels(modelsFile, models, `${endpoint}/chat/completions`, acBridge.key, {
+  return syncModels(modelsFile, models, `${endpoint}/chat/completions`, bridgeKey, {
     allowEmpty: true, requireExisting: process.platform === 'win32',
     owner: SOURCE_OWNERS.atomcode, clientId: model => model.id,
   });
 }
 async function acImport() {
-  // 被上游明确拒绝（套餐未启用/已下线）的模型不写入——写进客户端只会换来
-  // 一条伪装成回复的"参数错误"。网络原因（inconclusive）不下结论，照常放行。
-  const usable = model => acModelProbe[model.upstream]?.reason !== 'rejected';
-  const usableCount = acSelection.filter(id => usable({ upstream: id })).length;
-  const chosen = acModels().filter(model => acSelection.includes(model.upstream) && usable(model));
-  const active = state.target || 'workbuddy';
-  const result = await writeAtomcode(active, chosen);
-  update({ atomcode: acSnapshot() });
-  return { ...result, target: active, blocked: acSelection.length - usableCount };
+  return queueConfigWrite(async () => {
+    // 被上游明确拒绝（套餐未启用/已下线）的模型不写入——写进客户端只会换来
+    // 一条伪装成回复的"参数错误"。网络原因（inconclusive）不下结论，照常放行。
+    const usable = model => acModelProbe[model.upstream]?.reason !== 'rejected';
+    const usableCount = acSelection.filter(id => usable({ upstream: id })).length;
+    const chosen = acModels().filter(model => acSelection.includes(model.upstream) && usable(model));
+    const active = state.target || 'workbuddy';
+    const result = await writeAtomcode(active, chosen);
+    update({ atomcode: acSnapshot() });
+    return { ...result, target: active, blocked: acSelection.length - usableCount };
+  });
 }
 async function acRemove() {
-  const active = state.target || 'workbuddy';
-  const result = await writeAtomcode(active, []);
-  update({ atomcode: acSnapshot() });
-  return { ...result, target: active };
+  return queueConfigWrite(async () => {
+    const active = state.target || 'workbuddy';
+    const result = await writeAtomcode(active, []);
+    update({ atomcode: acSnapshot() });
+    return { ...result, target: active };
+  });
 }
 
 // ── 日日新（SenseNova）────────────────────────────────────────────────────
@@ -1232,18 +1295,20 @@ async function snSyncState() {
   snKey = await snReadKey(dataDir);
   snBase = await snReadApiBase(dataDir);
   const saved = await snReadSelection(dataDir);
-  const known = snModels().map(model => model.upstream);
+  const known = snChatModels().map(model => model.upstream);
   snSelection = (saved === null ? known : saved).filter(id => known.includes(id));
   update({ sensenova: snSnapshot() });
   return snSnapshot();
 }
 async function writeSensenova(target, models) {
-  if (!snKey) throw new Error('请先填写日日新 API Key');
+  if (models.length && !snKey) throw new Error('请先填写日日新 API Key');
+  const endpoint = snBase.apiBase;
+  const credential = snKey || '';
   if (target === 'dsh')
     // SN 直连商汤:条目 name 用纯目录展示名——DSH 界面会把 name/id 一起展示,
     // 再带一层 `SN · ` 前缀就成了用户实锤的「多个名字」;防混靠 owner 标记即可。
-    return syncDshProvider(dshProfiles, models, snBase.apiBase, snKey, {
-      allowEmpty: true, providerId: 'mobridge-sensenova', displayName: '墨桥 · 日日新',
+    return syncDshProvider(dshProfiles, models, endpoint, credential, {
+      allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-sensenova`, displayName: '墨桥 · 日日新',
       // 命名契约（2026-11-28 用户定案）：所有客户端的条目 label 一律带家族前缀
       // `SN · 目录展示名`（与本线 WorkBuddy/墨坊/Qoder 同款）——此前为规避「name/id 连读」
       // 把 DSH 的 label 覆盖成纯展示名，前缀丢失（用户实锤：DSH 下拉里日日新模型没有 SN·）。
@@ -1253,14 +1318,14 @@ async function writeSensenova(target, models) {
   if (target === 'mofang') {
     mofangInfo = await describeMofang(mofangOptions());
     const { file } = await resolveMofangConfig(mofangOptions());
-    return syncMofangProvider(models, snBase.apiBase, snKey, {
-      file, allowEmpty: true, providerId: 'mobridge-sensenova',
+    return syncMofangProvider(models, endpoint, credential, {
+      file, allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-sensenova`,
       owner: SOURCE_OWNERS.sensenova, name: '墨桥 · 日日新', ...snClient,
     });
   }
   if (target === 'qoder') {
     const { file } = await resolveQoderConfig(qoderOptions());
-    return syncQoderProviders(models, snBase.apiBase, snKey, {
+    return syncQoderProviders(models, endpoint, credential, {
       file, allowEmpty: true, source: 'sensenova', owner: SOURCE_OWNERS.sensenova, ...snClient,
     });
   }
@@ -1275,31 +1340,35 @@ async function writeSensenova(target, models) {
   // （2026-11-18 的线上事故：写入的是 `SN · xxx` 展示名，上游回 model is not found）。
   // name 写展示名（SN · 展示名），WorkBuddy 的模型列表里好认——注意别抄 id：
   // WorkBuddy 按「name:id」拼接显示，name 里再带一遍上游名就连读两遍（用户反馈太长）。
-  return syncModels(modelsFile, models, `${snBase.apiBase}/chat/completions`, snKey, {
+  return syncModels(modelsFile, models, `${endpoint}/chat/completions`, credential, {
     allowEmpty: true, requireExisting: process.platform === 'win32',
     owner: SOURCE_OWNERS.sensenova, clientId: model => model.upstream, labelOf: snClient.labelOf,
   });
 }
 async function snImport() {
   if (!snKey) throw new Error('请先填写日日新 API Key');
-  const chosen = snModels().filter(model => snSelection.includes(model.upstream));
-  const active = state.target || 'workbuddy';
-  const result = await writeSensenova(active, chosen);
-  snLastWrite = { time: new Date().toISOString(), target: active, count: result.count ?? chosen.length, changed: result.changed !== false };
-  update({ sensenova: snSnapshot() });
-  return { ...result, target: active };
+  return queueConfigWrite(async () => {
+    const chosen = snChatModels().filter(model => snSelection.includes(model.upstream));
+    const active = state.target || 'workbuddy';
+    const result = await writeSensenova(active, chosen);
+    snLastWrite = { time: new Date().toISOString(), target: active, count: result.count ?? chosen.length, changed: result.changed !== false };
+    update({ sensenova: snSnapshot() });
+    return { ...result, target: active };
+  });
 }
 async function snRemove() {
-  const active = state.target || 'workbuddy';
-  const result = await writeSensenova(active, []);
-  if (result.changed !== false) snLastWrite = null;
-  update({ sensenova: snSnapshot() });
-  return { ...result, target: active };
+  return queueConfigWrite(async () => {
+    const active = state.target || 'workbuddy';
+    const result = await writeSensenova(active, []);
+    if (result.changed !== false) snLastWrite = null;
+    update({ sensenova: snSnapshot() });
+    return { ...result, target: active };
+  });
 }
 async function snValidateAction() {
   if (!snKey) throw new Error('尚未配置 API Key，请先填写');
   const scope = beginProbeScope();
-  const result = await snValidate(snKey, { baseUrl: snBase.apiBase, preferred: SN_PROBE_MODEL, timeoutMs: serviceSettings.sensenovaTimeoutMs });
+  const result = await snValidate(snKey, { baseUrl: snBase.apiBase, preferred: SN_PROBE_MODEL, timeoutMs: serviceSettings.sensenovaTimeoutMs, signal: scope.signal });
   snValidation = { ...result, time: new Date().toISOString() };
   // 鉴权通过就把每个模型都真跑一遍：账号能连不等于每个模型都可用。
   try {
@@ -1346,41 +1415,48 @@ async function setTarget(next) {
     if (!traeInfo.exists) throw new Error('未检测到 Trae 数据库；请先启动一次 Trae CN（%APPDATA%/Trae CN）');
     // 切换不再写入（Trae 已改引导式接入），运行中也能切：清理残留时 syncTraeModels 会自行拦。
   }
-  // 等排队中的自动写入落完再清理：否则一次轮末同步可能在切换后又写回旧目标。
-  await syncWrites;
-  const previous = state.target || 'workbuddy';
-  state = { ...state, target: next };
-  // 「切目标 = 搬走」是可选行为（设置面板可开，默认关）：
-  // 默认只改"往哪写"——不动旧目标里的条目、也不自动把勾选写进新目标；
-  // 清理旧目标用「移除配置」、写新目标用「写入配置」，都由用户显式触发。
-  // 引导式接入的 Trae 无论开关都不清理：墨桥从没往里写过条目，清理只会白撞运行中检查。
-  if (serviceSettings.migrateOnTargetSwitch && previous !== 'trae') {
+  // 迁移与普通写入共用串行队列；失败时恢复新旧目标的原始字节和设置。
+  return queueConfigWrite(async () => {
+    const previous = (state.target || 'workbuddy') as TargetKey;
+    if (previous === next) return { target: next, changed: false, count: 0 };
+    const previousFiles = await snapshotTarget(previous);
+    const nextFiles = await snapshotTarget(next);
+    if (nextFiles.some(nextFile => previousFiles.some(previousFile => sameConfigFile(previousFile.file, nextFile.file))))
+      throw new Error('新旧写入目标指向同一配置文件，无法安全迁移');
+    const previousSettings = await snapshotFiles([settingsFile]);
+    const runtimeSnapshot = { settings, mofangInfo, qoderInfo, traeInfo };
+    state = { ...state, target: next };
     try {
-      if (previous === 'dsh' && dshProfiles.length) await syncDshProvider(dshProfiles, [], endpoint, key, { allowEmpty: true });
-      else if (previous === 'mofang' && mofangInfo.exists) await writePublished('mofang', []);
-      else if (previous === 'qoder' && qoderInfo.exists) await writePublished('qoder', []);
-      else if (previous === 'workbuddy' && modelsFile) await writePublished('workbuddy', []);
-    } catch (error) {
-      // 清理失败要退回去：内存目标不能比落盘的设置跑在前面。
+      let sync = null;
+      if (serviceSettings.migrateOnTargetSwitch) {
+        // 先确保新目标三条线都可写，再清理旧目标；任一步失败都整体回滚。
+        sync = await writeAllSources(next);
+        if (previous !== 'trae' || traeInfo.owned) await writeAllSources(previous, true);
+        const updated = { ...settings, target: next };
+        await atomicWrite(settingsFile, JSON.stringify(updated));
+        settings = updated;
+      } else {
+        const updated = { ...settings, target: next };
+        await atomicWrite(settingsFile, JSON.stringify(updated));
+        settings = updated;
+      }
+      mofangInfo = await describeMofang(mofangOptions());
+      qoderInfo = await describeQoder(qoderOptions());
+      traeInfo = await describeTrae(traeOptions());
+      update({ target: next, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment() });
+      await refreshTargets();
+      if (sync) return { ...sync, target: next, changed: true, migrated: true, count: Object.values(sync).reduce((sum, result: any) => sum + (result.count || 0), 0) };
+      return { target: next, changed: true, count: 0, migrated: false };
+    } catch (error: any) {
       state = { ...state, target: previous };
-      throw new Error('清理原写入目标失败：' + error.message);
+      settings = runtimeSnapshot.settings;
+      ({ mofangInfo, qoderInfo, traeInfo } = runtimeSnapshot);
+      update({ dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment() });
+      try { await restoreFiles([...nextFiles, ...previousFiles, ...previousSettings]); }
+      catch (rollbackError: any) { throw new Error(`${error.message}；${rollbackError.message}`); }
+      throw new Error('迁移失败，已恢复原配置：' + error.message);
     }
-  }
-  const updated = { ...settings, target: next };
-  await atomicWrite(settingsFile, JSON.stringify(updated));
-  settings = updated;
-  mofangInfo = await describeMofang(mofangOptions());
-  qoderInfo = await describeQoder(qoderOptions());
-  traeInfo = await describeTrae(traeOptions());
-  update({ target: next, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment() });
-  await refreshTargets();
-  if (serviceSettings.migrateOnTargetSwitch) {
-    const sync = await syncPublished();
-    if (sync.error) throw new Error(sync.error);
-    return { ...sync, target: next };
-  }
-  // 未迁移：勾选保持不变（切回来时条目还在旧目标里，随时能再切回去用）。
-  return { target: next, changed: true, count: 0, migrated: false };
+  });
 }
 
 // ── 设置 ─────────────────────────────────────────────────────────────────
@@ -1409,40 +1485,54 @@ async function saveSettings(patch) {
     else merged[key] = value;
   }
 
-  // 顺序有讲究：先用旧位置清理 → 再切运行时 → 最后落盘。
-  // 任何一步失败都回滚运行时快照，绝不留下「设置已落盘但内存还指向旧路径」的错位。
-  const snapshot = { modelsFile, dshHome, dshProfiles, mofangInfo };
-  if (changedTargets.length) {
-    await cleanupOldPaths(changedTargets);
+  // 路径迁移是事务：先写新位置、再清旧位置；任一步失败都恢复文件、设置和内存路径。
+  return queueConfigWrite(async () => {
+    const runtimeSnapshot = { modelsFile, dshHome, dshProfiles, mofangInfo, qoderInfo, traeInfo };
+    const oldSettings = settings;
+    const oldServiceSettings = serviceSettings;
+    const oldByTarget = new Map(await Promise.all(changedTargets.map(async target => [target, await snapshotTarget(target)] as const)));
+    const newByTarget = new Map(await Promise.all(changedTargets.map(async target => [target, await snapshotTarget(target, merged)] as const)));
+    const oldFiles = [...oldByTarget.values()].flat();
+    const newFiles = [...newByTarget.values()].flat();
+    const migratingTargets = changedTargets.filter(target => {
+      const before = oldByTarget.get(target) || [];
+      const after = newByTarget.get(target) || [];
+      return !(before.length === after.length && before.every(file => after.some(nextFile => sameConfigFile(file.file, nextFile.file))));
+    });
+    if (migratingTargets.length && newFiles.some(newFile => oldFiles.some(oldFile => sameConfigFile(oldFile.file, newFile.file))))
+      throw new Error('新旧配置路径指向同一文件，无法安全迁移');
+    const oldSettingsFile = await snapshotFiles([settingsFile]);
     try {
-      await applyTargetPaths(merged);
+      if (migratingTargets.length) {
+        await cleanupOldPaths(migratingTargets);
+        await applyTargetPaths(merged);
+        if (migratingTargets.includes((state.target || 'workbuddy') as TargetKey)) await writeAllSources((state.target || 'workbuddy') as TargetKey);
+      } else if (changedTargets.length) {
+        await applyTargetPaths(merged);
+      }
       await atomicWrite(settingsFile, JSON.stringify(merged));
-    } catch (error) {
-      ({ modelsFile, dshHome, dshProfiles, mofangInfo } = snapshot);
-      update({ modelsFile, dsh: dshAttachment(), mofang: mofangAttachment() });
-      throw error;
+    } catch (error: any) {
+      ({ modelsFile, dshHome, dshProfiles, mofangInfo, qoderInfo, traeInfo } = runtimeSnapshot);
+      settings = oldSettings;
+      serviceSettings = oldServiceSettings;
+      update({ modelsFile, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment() });
+      try { await restoreFiles([...newFiles, ...oldFiles, ...oldSettingsFile]); }
+      catch (rollbackError: any) { throw new Error(`${error.message}；${rollbackError.message}`); }
+      throw new Error('路径迁移失败，已恢复原配置：' + error.message);
     }
-  } else {
-    await atomicWrite(settingsFile, JSON.stringify(merged));
-  }
-
-  // 缓存的三个时长要立刻生效：用户改完去看"为什么它还是缓存"是说不通的。
-  probeCache.configure({
-    okTtlMinutes: next.probeCacheMinutes,
-    transientTtlMinutes: next.transientTtlMinutes,
-    rejectTtlMinutes: next.rejectTtlMinutes,
+    probeCache.configure({
+      okTtlMinutes: next.probeCacheMinutes,
+      transientTtlMinutes: next.transientTtlMinutes,
+      rejectTtlMinutes: next.rejectTtlMinutes,
+    });
+    serviceSettings = next;
+    settings = merged;
+    const targetPaths = await describeTargetPaths();
+    update({ settings: next, targetPaths });
+    if (changedTargets.length) await refreshTargets();
+    log.write(`${new Date().toISOString()} 设置已更新：${JSON.stringify({ ...picked, ...pathPicked })}\n`);
+    return { settings: next, targetPaths, changedTargets: changedTargets.map(t => TARGET_LABEL[t]) };
   });
-  serviceSettings = next;
-  settings = merged;
-  const targetPaths = await describeTargetPaths();
-  update({ settings: next, targetPaths });
-  if (changedTargets.length) {
-    await refreshTargets();
-    // 改的就是当前目标时，把现有可用模型立刻写进新位置，别让用户以为改完没生效。
-    if (changedTargets.includes((state.target || 'workbuddy') as TargetKey)) await syncPublished();
-  }
-  log.write(`${new Date().toISOString()} 设置已更新：${JSON.stringify({ ...picked, ...pathPicked })}\n`);
-  return { settings: next, targetPaths, changedTargets: changedTargets.map(t => TARGET_LABEL[t]) };
 }
 
 // 清空判定缓存：只丢"结论"，不动当前这一轮的检测结果（那是刚量出来的事实）。
@@ -1465,8 +1555,9 @@ const settle = (work, ms) => Promise.race([
 async function shutdown(code = 0) {
   if (stopping) return;
   stopping = true;
+  await settle(familyRegistry?.stop(), 1500);
   probeAbort.abort();
-  server?.abortAll?.(); server?.closeAllConnections();
+  (server as any)?.abortAll?.(); server?.closeAllConnections();
   server?.removeAllListeners('request');
   // 收摊期间进来的请求直接 503，而不是挂在半死的服务上。
   server?.on('request', (_req, res) => { res.writeHead(503); res.end(); });
@@ -1492,7 +1583,7 @@ process.on('message', message => { if (message === 'shutdown') shutdown(); });
 process.on('disconnect', () => shutdown());
 process.on('SIGTERM', () => shutdown()); process.on('SIGINT', () => shutdown());
 process.on('uncaughtException', e => { update({ phase: 'error', message: e.message }); shutdown(1); });
-process.on('unhandledRejection', e => { update({ phase: 'error', message: String(e?.message || e) }); shutdown(1); });
+process.on('unhandledRejection', (e: any) => { update({ phase: 'error', message: String(e?.message || e) }); shutdown(1); });
 try {
   update({ phase: 'starting', bootStep: 'service' }); // 启动页真实步骤：后台服务进程已拉起
   const cached = await probeCache.load();
@@ -1502,7 +1593,7 @@ try {
   if (!cached) await syncPublished([]);
   let startupProxyEnv;
   try { startupProxyEnv = await systemProxyEnvironment(state.useSystemProxy); }
-  catch (error) {
+  catch (error: any) {
     // 全新安装默认跟随系统代理，但一台根本没配手动代理的机器也必须能下载。
     // 明确保存过"开"的用户例外：那是用户的选择，出错就该报出来。
     if (settings.useSystemProxy === true) throw error;
@@ -1515,7 +1606,7 @@ try {
   // 触发 ensureRuntime 时才真正下载（进度经 state.message 展示）。
   try {
     binary = await findRuntime(dataDir, message => update({ message }), { ...runtimeFindOptions(), autoInstall: false });
-  } catch (error) {
+  } catch (error: any) {
     binary = null;
     log.write(`${new Date().toISOString()} OpenCode 运行时未就绪，启动跳过（${error.message}）；用到时按需准备\n`);
   }
@@ -1524,7 +1615,7 @@ try {
     refresh: async () => { await ensureRuntime(); return readModels() },
     probe: async (modelID, reveal, autoImport, opts) => { await ensureRuntime(); return startProbes(modelID, reveal, autoImport, opts) },
     findConfig: async (...args) => { await ensureRuntime(); return findConfig(...args) },
-    importModels, removeImported, setSystemProxy, setTarget,
+    importModels, removeImported, removeAllWrites, setSystemProxy, setTarget,
     inspectTargets: async () => { await refreshTargets(); return state.targets },
     saveSettings, autoLocatePath, clearCache: clearProbeCache,
     sensenova: {
@@ -1534,7 +1625,7 @@ try {
       resetBase: async () => { const saved = await snSaveApiBase(dataDir, ''); snValidation = null; snProbeResults = {}; await snSyncState(); return saved },
       validate: snValidateAction,
       probe: snProbeAction,
-      selection: async value => { await snSaveSelection(dataDir, value?.ids); await snSyncState(); return { selection: snSelection, excluded: snModels().map(m => m.upstream).filter(id => !snSelection.includes(id)) } },
+      selection: async value => { await snSaveSelection(dataDir, value?.ids); await snSyncState(); return { selection: snSelection, excluded: snChatModels().map(m => m.upstream).filter(id => !snSelection.includes(id)) } },
       import: snImport,
       remove: snRemove,
     },
@@ -1571,11 +1662,9 @@ try {
           ? acModels().filter(model => ids.includes(model.upstream) || ids.includes(model.id))
           : acModels();
         if (!wanted.length) return acSnapshot();
-        const scope = beginProbeScope();
-        try {
-          acModelProbe = { ...acModelProbe, ...await acProbeModels(wanted, scope.signal, (done, total) => update({ atomcode: { ...acSnapshot(), probeProgress: { done, total, concurrency: probeConcurrency() } } })).catch(() => ({})) };
-        } finally { activeProbeScopes.delete(scope); update({ atomcode: { ...acSnapshot(), probeProgress: null } }); }
-        acProbedAt = Date.now();
+        const r = await startAcProbe(wanted, (done, total) => update({ atomcode: { ...acSnapshot(), probeProgress: { done, total, concurrency: probeConcurrency() } } }));
+        acModelProbe = { ...acModelProbe, ...r };
+        if (Object.keys(r).length) acProbedAt = Date.now();
         update({ atomcode: acSnapshot() });
         return acSnapshot();
       },
@@ -1590,6 +1679,11 @@ try {
     // 标志位让未开始的模型直接跳过；abort 掐断每线在跑的请求——否则要等各自超时
     // （OC 默认 300s），用户看到的就是「停止中」挂很久。
     stopProbes: () => { probeStop.oc = probeStop.sn = probeStop.ac = true; for (const c of activeProbeScopes) c.abort(); activeProbeScopes.clear(); return { stopped: true }; } });
+  // 端口此时已由 createServer 安装真实路由；registry 只发布这个实际监听端口。
+  familyRegistry = await startFamilyRegistry({
+    port, dataDir, version: process.env.MOBRIDGE_VERSION || '0.2.1',
+    log: message => log.write(`${new Date().toISOString()} ${message}\n`),
+  });
   // AtomCode 转发口：独立端口、独立口令，错了也不影响主转发口。
   // daemon 优先/网关兜底的实现在模块级 acDaemonComplete（探测与转发共用同一条路）。
   try {
@@ -1601,10 +1695,10 @@ try {
       // 墨镜账本（T1.4）：AtomCode 口的每次转发也记一行（渠道=atomcode，model=上游真名）。
       onCall: info => { try { ledgerHook.report({ ...info, upstream: 'atomcode' }); } catch { /* 旁路不抛 */ } },
     });
-  } catch (error) {
+  } catch (error: any) {
     acBridge = null;
     update({ atomcode: { ...acSnapshot(), bridgeError: (error as Error).message } });
-    log(`AtomCode 转发口启动失败：${(error as Error).message}`);
+    log.write(`AtomCode 转发口启动失败：${(error as Error).message}`);
   }
   update({ phase: 'starting', bootStep: 'atomcode' }); // AtomCode 检测与目录加载
   // AC 目录后台拉取(不 await):boot 不被 AtomCode daemon 冷启动拖住——
@@ -1629,6 +1723,9 @@ try {
       // **不再自动写入客户端**——写入只由用户点「写入配置」显式触发(2026-11-18 用户定案)。
       update({ bootStep: 'probe' });
       const round = startProbes(undefined, true, false);
+      if (!('completion' in round)) throw new Error(round.message || '启动探测未能开始');
+      // startProbes 为面板保持“立即返回已开始”；启动页则必须等 worker、缓存与收尾全部完成。
+      await round.completion;
       console.log(`MoBridge ready at ${endpoint}; ${models.length} free models; probe cache hit ${round?.reused ?? 0}, probing ${round?.probing ?? 0}`);
     } else {
       // 启动自动检测已关(用户拍板 2026-11-27):boot 只等墨桥服务,秒级切主界面;
@@ -1648,4 +1745,4 @@ try {
     update({ phase: 'ready', bootStep: 'runtime', cacheEntries: probeCache.size(), message: 'OpenCode 运行时未安装：进入「OpenCode 接入」页或点「检测全部」时自动下载', changelog });
     console.log(`MoBridge ready at ${endpoint} (deferred OpenCode runtime)`);
   }
-} catch (e) { update({ phase: 'error', message: e.message }); if (!runtime) await shutdown(1); }
+} catch (e: any) { update({ phase: 'error', message: e.message }); if (!runtime) await shutdown(1); }
