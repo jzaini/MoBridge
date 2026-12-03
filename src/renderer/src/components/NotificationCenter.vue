@@ -1,3 +1,58 @@
+<template>
+  <div ref="root" class="notice-root">
+    <NButton size="small" quaternary class="notice-btn" :class="{ active: open }" :aria-expanded="open"
+      :title="unreadCount ? `通知中心（${unreadCount} 条未读）` : '通知中心'" @click="toggle">
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none"
+        stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 9a6 6 0 1 0-12 0c0 5-2 6-2 6h16s-2-1-2-6" />
+        <path d="M10.3 20a2 2 0 0 0 3.4 0" />
+      </svg>
+      <span v-if="unreadCount" class="notice-badge">{{ badge }}</span>
+    </NButton>
+
+    <div v-if="open" class="notice-panel" role="dialog" aria-label="通知历史">
+      <header class="np-head">
+        <span class="np-title">通知历史</span>
+        <span class="np-count">{{ notices.length }} 条</span>
+        <NButton size="tiny" text class="np-link" :disabled="!notices.length" @click="clearNotices">清空</NButton>
+      </header>
+
+      <div v-if="!notices.length" class="np-empty">还没有通知。检测、写入、登录这些动作的结果都会记在这里，关掉浮层也能回看。</div>
+
+      <ul v-else class="np-list">
+        <li v-for="item in notices" :key="item.id">
+          <button class="np-item" type="button" :class="[item.kind, { unread: !item.read }]" @click="openDetail(item)">
+            <span class="np-mark" aria-hidden="true">{{ MARK[item.kind] || 'i' }}</span>
+            <span class="np-copy">
+              <span class="np-text">{{ item.text }}</span>
+              <span class="np-meta">
+                <span v-if="item.source" class="np-source">{{ item.source }}</span>{{ timeText(item.at) }}<template v-if="item.detail"> · 含详情</template>
+              </span>
+            </span>
+          </button>
+        </li>
+      </ul>
+    </div>
+
+    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
+      <div v-if="detail" class="np-detail" role="dialog" aria-modal="true" aria-label="通知详情">
+        <header class="np-detail-head">
+          <div>
+            <h3>{{ detail.kind === 'error' ? '失败' : detail.kind === 'ok' ? '完成' : '提示' }}<span v-if="detail.source" class="np-source">{{ detail.source }}</span></h3>
+            <p>{{ fullTime(detail.at) }}</p>
+          </div>
+          <NButton size="tiny" quaternary circle class="np-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
+        </header>
+        <p class="np-detail-text">{{ detail.text }}</p>
+        <template v-if="detail.detail">
+          <h4 class="np-detail-sub">原始输出</h4>
+          <pre class="np-detail-raw">{{ detail.detail }}</pre>
+        </template>
+      </div>
+    </NModal>
+  </div>
+</template>
+
 <script setup lang="ts">
 // 通知中心：顶栏的铃铛 + 历史列表 + 单条详情。
 //
@@ -63,61 +118,6 @@ function fullTime(at: number): string {
 
 const MARK: Record<string, string> = { ok: '✓', error: '!', info: 'i' }
 </script>
-
-<template>
-  <div ref="root" class="notice-root">
-    <NButton size="small" quaternary class="notice-btn" :class="{ active: open }" :aria-expanded="open"
-      :title="unreadCount ? `通知中心（${unreadCount} 条未读）` : '通知中心'" @click="toggle">
-      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none"
-        stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M18 9a6 6 0 1 0-12 0c0 5-2 6-2 6h16s-2-1-2-6" />
-        <path d="M10.3 20a2 2 0 0 0 3.4 0" />
-      </svg>
-      <span v-if="unreadCount" class="notice-badge">{{ badge }}</span>
-    </NButton>
-
-    <div v-if="open" class="notice-panel" role="dialog" aria-label="通知历史">
-      <header class="np-head">
-        <span class="np-title">通知历史</span>
-        <span class="np-count">{{ notices.length }} 条</span>
-        <NButton size="tiny" text class="np-link" :disabled="!notices.length" @click="clearNotices">清空</NButton>
-      </header>
-
-      <div v-if="!notices.length" class="np-empty">还没有通知。检测、写入、登录这些动作的结果都会记在这里，关掉浮层也能回看。</div>
-
-      <ul v-else class="np-list">
-        <li v-for="item in notices" :key="item.id">
-          <button class="np-item" type="button" :class="[item.kind, { unread: !item.read }]" @click="openDetail(item)">
-            <span class="np-mark" aria-hidden="true">{{ MARK[item.kind] || 'i' }}</span>
-            <span class="np-copy">
-              <span class="np-text">{{ item.text }}</span>
-              <span class="np-meta">
-                <span v-if="item.source" class="np-source">{{ item.source }}</span>{{ timeText(item.at) }}<template v-if="item.detail"> · 含详情</template>
-              </span>
-            </span>
-          </button>
-        </li>
-      </ul>
-    </div>
-
-    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
-      <div v-if="detail" class="np-detail" role="dialog" aria-modal="true" aria-label="通知详情">
-        <header class="np-detail-head">
-          <div>
-            <h3>{{ detail.kind === 'error' ? '失败' : detail.kind === 'ok' ? '完成' : '提示' }}<span v-if="detail.source" class="np-source">{{ detail.source }}</span></h3>
-            <p>{{ fullTime(detail.at) }}</p>
-          </div>
-          <NButton size="tiny" quaternary circle class="np-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
-        </header>
-        <p class="np-detail-text">{{ detail.text }}</p>
-        <template v-if="detail.detail">
-          <h4 class="np-detail-sub">原始输出</h4>
-          <pre class="np-detail-raw">{{ detail.detail }}</pre>
-        </template>
-      </div>
-    </NModal>
-  </div>
-</template>
 
 <style scoped>
 .notice-root { position: relative; display: inline-flex; }

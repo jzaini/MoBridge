@@ -51,6 +51,10 @@
             @click="active = v.key">{{ v.label }}</NButton>
         </nav>
         <div class="header-right">
+          <NButton size="tiny" quaternary class="remove-all-entry"
+            :disabled="phaseInfo.kind !== 'ok'"
+            title="移除墨桥写入到所有客户端的模型条目：先展示清单，确认后执行（你手写的配置不受影响）"
+            @click="removeAllOpen = true">移除全部</NButton>
           <dl class="status-cluster" aria-label="当前状态">
             <div class="sc-item">
               <dt>服务</dt>
@@ -102,6 +106,7 @@
         <component :is="activeComp" />
       </main>
       <SettingsModal :show="settingsOpen" @close="settingsOpen = false" />
+      <RemoveAllPanel :show="removeAllOpen" @close="removeAllOpen = false" />
       <ConfirmModal :show="stopConfirm" title="确认停止本地服务" ok-text="停止服务" danger
         @close="stopConfirm = false" @ok="doServiceStop">
         <p class="stop-note">停止后：<b>127.0.0.1 的转发口不再响应</b>，已写入 WorkBuddy / DSH / 墨坊 的模型会连接失败，直到重新启动服务。</p>
@@ -155,6 +160,7 @@ import ToastHost from './components/ToastHost.vue'
 import OpProgress from './components/OpProgress.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
+import RemoveAllPanel from './components/RemoveAllPanel.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import OpenCodeView from './views/OpenCodeView.vue'
 import AtomCodeView from './views/AtomCodeView.vue'
@@ -263,6 +269,7 @@ try { window.bridge.onOpenSettings(() => { settingsOpen.value = true }) } catch 
 // 不再单独挂一个「更多」菜单——低频动作只有启停这一件，「更多」是给 ≥3 件低频动作准备的。
 // 停止有确认弹窗（转发口会断，客户端模型连不上）；启动直接执行，无需确认。
 const stopConfirm = ref(false)
+const removeAllOpen = ref(false)
 const serviceStopped = computed(() => state.value.phase === 'stopped')
 const serviceStarting = computed(() => state.value.phase === 'starting')
 // 主进程广播的退出中标记（publish() 在 quitting 时带上）：遮罩的开关。
