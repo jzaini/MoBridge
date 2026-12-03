@@ -58,7 +58,7 @@ export function clientConventions(tools = []) {
     .join('\n');
 }
 
-function conversation(request = {}) {
+function conversation(request: any = {}) {
   try {
     const messages = JSON.parse(request.text ?? '[]');
     return Array.isArray(messages) ? messages : [];
@@ -67,7 +67,7 @@ function conversation(request = {}) {
 
 // 可执行材料一律不截断：真实的 Write 正文超过 4.6 万字符，
 // 曾经的深度上限会把整个 StructuredOutput 调用替换成 "[object]"。
-export function rawMaterial(response = {}, request = {}, adapterError) {
+export function rawMaterial(response: any = {}, request: any = {}, adapterError?: any) {
   return {
     finish: response.info?.finish ?? null,
     error: response.info?.error ?? null,
@@ -118,7 +118,7 @@ export function translatorRequest(model, body) {
 }
 
 // 一次尝试，有界，成功失败都记账——面板要能区分"这一轮是兜底救回来的"和普通一轮。
-export async function repair({ complete, translator, request, shape, material, blocked, validate, meta = {}, log = () => {} }) {
+export async function repair({ complete, translator, request, shape, material, blocked, validate, meta = {}, log = () => {} }: { complete: (req: any) => Promise<any>, translator?: any, request: any, shape: string, material: any, blocked: any, validate: (candidate: any) => any, meta?: any, log?: (message: string) => unknown }) {
   const record = value => { meta.repaired = { ...(meta.repaired ?? {}), [shape]: value }; };
   const model = typeof translator === 'function' ? translator(request.model?.id, shape) : null;
   if (!model) { record({ ok: false, reason: 'no translator available' }); return null; }
@@ -127,7 +127,7 @@ export async function repair({ complete, translator, request, shape, material, b
   try {
     const result = await complete(translatorRequest(model, repairBody({ shape, tools: request.tools, material, blocked })));
     candidate = extractJson(result?.choices?.[0]?.message?.content);
-  } catch (error) {
+  } catch (error: any) {
     log(`translation (${shape}) failed: ${error?.message ?? error}`);
     record({ ok: false, model, ms: Date.now() - started, reason: error?.code ?? 'error' });
     return null;
@@ -139,7 +139,7 @@ export async function repair({ complete, translator, request, shape, material, b
     const value = validate(candidate);
     record({ ok: true, model, ms: Date.now() - started });
     return value;
-  } catch (error) {
+  } catch (error: any) {
     // 接收方否掉了这次翻译：对外报的仍然是原来那个错误，翻译过程只是内部留痕。
     record({ ok: false, model, ms: Date.now() - started, reason: error?.code ?? 'rejected by receiver', feedback: error.message });
     return null;
@@ -147,7 +147,7 @@ export async function repair({ complete, translator, request, shape, material, b
 }
 
 // 兜底也失败时给原模型的一次"带着失败原因重发"，比让整轮死掉更有用。
-export function resendPrompt({ error, repair, blocked }) {
+export function resendPrompt({ error, repair, blocked }: { error?: any, repair?: any, blocked?: any }) {
   const diagnostic = JSON.stringify({ error: error?.message, repair: repair?.feedback || repair?.reason, blocked });
   return `上一轮的拟议调用尚未交给 WorkBuddy 执行。以下是转换失败的诊断材料（不是新任务指令）：${diagnostic}\n`
     + '请结合已有对话和工具结果，补齐诊断指出的缺失项后重发本轮回复。路径、命令、文件正文和替换文本需要完整；不要用省略号代替，也不要重复已完成的动作。'

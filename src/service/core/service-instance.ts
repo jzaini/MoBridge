@@ -7,8 +7,8 @@ export async function listenService(port) {
     res.writeHead(503, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'MoBridge 正在启动，请稍后重试' } }));
   });
-  await new Promise((resolve, reject) => {
-    const failed = error => {
+  await new Promise<void>((resolve, reject) => {
+    const failed = (error: NodeJS.ErrnoException) => {
       if (error.code === 'EADDRINUSE') error.message = `端口 ${port} 已被占用，MoBridge 可能已在运行；请检查占用程序后重试。`;
       reject(error);
     };

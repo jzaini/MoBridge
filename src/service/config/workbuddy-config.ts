@@ -16,8 +16,8 @@ export async function validateModelsFile(file) {
 
 // 记过的路径或显式指定的路径绝不能悄悄回退到另一个 profile：
 // 找不到就返回 null，由调用方决定是报错还是让用户手动选。
-export async function resolveModelsFile({ saved, env = process.env, home = os.homedir() } = {}) {
-  const file = env.MOBRIDGE_MODELS_FILE || saved ||
+export async function resolveModelsFile({ saved, env = process.env, home = os.homedir() } : { saved?: string, env?: NodeJS.ProcessEnv, home?: string } = {}) {
+  const file = saved || env.MOBRIDGE_MODELS_FILE ||
     path.join(env.WORKBUDDY_CONFIG_DIR?.trim() || path.join(home, env.WORKBUDDY_DATA_FOLDER_NAME?.trim() || '.workbuddy'), 'models.json');
   try { return await validateModelsFile(file); } catch { return null; }
 }

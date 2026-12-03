@@ -31,19 +31,19 @@ export interface SensenovaModel {
   caps: string[];
   note: string;
   /** 图像生成模型不走 /chat/completions，不参与文本可用性检测。 */
-  chatProbe?: boolean;
+  chatProbe: boolean;
 }
 
 // 数据来源：官方文档「模型总览」+ 发布说明（6.8 Flash 原生 256K，Flash-Lite 128K）。
 // images 取保守值：只有明确主打多模态的 6.8 Flash 标 true，避免客户端拼图文数组后命中 400。
-const MODELS: SensenovaModel[] = [
+const MODELS: Array<Omit<SensenovaModel, 'chatProbe'>> = [
   { id: 'SN · sensenova-6.8-flash', upstream: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', kind: 'chat', context: 256000, images: true, caps: [CAP.multimodal, CAP.agent],
     note: '6.8 系列旗舰多模态智能体，原生 256K 上下文，擅长办公 / 设计 / 数据分析。' },
   { id: 'SN · sensenova-6.8-flash-lite', upstream: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash Lite', kind: 'chat', context: 131072, images: false, caps: [CAP.multimodal],
     note: '轻量多模态，享有专属积分池（5h 窗口 60k / 周 600k）。按纯文本接入更稳。' },
-  { id: 'SN · sensenova-u1.5-lite', upstream: 'sensenova-u1.5-lite', name: 'SenseNova U1.5 Lite', kind: 'image', context: null, images: true, caps: [CAP.imageGen], chatProbe: false,
+  { id: 'SN · sensenova-u1.5-lite', upstream: 'sensenova-u1.5-lite', name: 'SenseNova U1.5 Lite', kind: 'image', context: null, images: true, caps: [CAP.imageGen],
     note: 'U1.5 图像创作；走 /images/generations，不参与文本可用性检测。' },
-  { id: 'SN · sensenova-u1.5-fast', upstream: 'sensenova-u1.5-fast', name: 'SenseNova U1.5 Fast', kind: 'image', context: null, images: true, caps: [CAP.imageGen], chatProbe: false,
+  { id: 'SN · sensenova-u1.5-fast', upstream: 'sensenova-u1.5-fast', name: 'SenseNova U1.5 Fast', kind: 'image', context: null, images: true, caps: [CAP.imageGen],
     note: 'U1.5 图像创作加速版；走 /images/generations，不参与文本可用性检测。' },
   { id: 'SN · deepseek-flash', upstream: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', kind: 'chat', context: null, images: false, caps: [CAP.text, CAP.reasoning],
     note: 'DeepSeek V4.1 Flash，通用对话与推理。' },
@@ -59,7 +59,7 @@ const MODELS: SensenovaModel[] = [
 
 export function allModels(): SensenovaModel[] {
   // 返回副本：调用方改动不该影响这份静态清单。
-  return MODELS.map(model => ({ ...model, caps: [...model.caps] }));
+  return MODELS.map(model => ({ ...model, chatProbe: model.kind === 'chat', caps: [...model.caps] }));
 }
 export function chatModels(): SensenovaModel[] {
   return allModels().filter(model => model.chatProbe !== false);

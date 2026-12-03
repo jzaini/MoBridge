@@ -11,7 +11,7 @@ export async function replaceWithRetry(temp, target, { rename = fs.rename, sleep
   for (let attempt = 0; ; attempt++) {
     try { return await rename(temp, target); }
     catch (error) {
-      if (!TRANSIENT.has(error.code) || attempt >= delays.length) throw error;
+      if (!TRANSIENT.has((error as { code?: string }).code) || attempt >= delays.length) throw error;
       await sleep(delays[attempt]);
     }
   }

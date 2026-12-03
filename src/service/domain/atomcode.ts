@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { CLIENT_PREFIX, DEFAULT_PLAN_API, DEFAULT_GATEWAY, configFile } from '../config/atomcode.ts';
+import { runWithConcurrency } from './pool.ts';
 
 // AtomCode 模型目录：主来源是 CodingPlan 的实时接口（按账号档位返回），
 // 接口不可用 / 离线时才回落到 ~/.atomcode/config.toml 里 /login 写下的快照。
@@ -70,19 +71,19 @@ export async function probePlanModels(
   gateway: string,
   token: string,
   models: Array<{ upstream: string }>,
-  { timeoutMs = 30000, signal = null as AbortSignal | null, fetchImpl = globalThis.fetch as typeof fetch, onProgress = null as ((done: number, total: number) => void) | null } = {},
+  { timeoutMs = 30000, concurrency = 6, signal = null as AbortSignal | null, fetchImpl = globalThis.fetch as typeof fetch, onProgress = null as ((done: number, total: number) => void) | null } = {},
 ): Promise<Record<string, ModelProbeResult>> {
   const results: Record<string, ModelProbeResult> = {};
   // onProgress（N/M）：AC gateway 兜底路径此前没有进度推送——UI 只有孤零零的耗时，
   // 与 daemon 路径 / OC / SN 的「N/M · 并行 N」口径不一致（用户实锤）。
   let done = 0;
-  await Promise.all(models.map(async model => {
+  await runWithConcurrency(models, concurrency, async model => {
     const result = await probeOne(model.upstream);
     // 手动停止掐断的请求不算结论（保留该模型上一次的判定）
     if (result) results[model.upstream] = result;
     done += 1;
     onProgress?.(done, models.length);
-  }));
+  });
   return results;
 
   async function probeOne(upstream: string): Promise<ModelProbeResult | null> {
@@ -206,7 +207,7 @@ export function clearCatalogCache() { cache.clear(); }
 /** force=true 穿透缓存，供页面「刷新模型」使用。 */
 export async function loadCatalog(
   token: string | null,
-  { force = false, clientVersion = '5.2.6', home, fetchImpl = globalThis.fetch as typeof fetch } = {},
+  { force = false, clientVersion = '5.2.6', home, fetchImpl = globalThis.fetch as typeof fetch } : { force?: boolean, clientVersion?: string, home?: string, fetchImpl?: typeof fetch } = {},
 ): Promise<CatalogResult> {
   if (!token) return { models: [], source: 'none', plan: null, fetchedAt: null, error: '未登录' };
   const key = token.slice(-24);

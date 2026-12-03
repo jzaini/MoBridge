@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createServer } from '../../src/service/core/server.ts';
+import { verifyEnvelope } from '@mofamily/kernel';
 
 const KEY = 'test-key-123';
 const MODELS = [{ id: 'opencode/big-pickle', name: 'Big Pickle', images: true, reasoning: true, variants: {}, toolcall: true }];
@@ -61,6 +62,23 @@ test('/v1/models 只列可发布模型，用客户端可见 id 命名', async ()
     assert.equal(data.object, 'list');
     assert.deepEqual(data.data.map(m => m.id), ['OC · Big Pickle']);
     assert.equal(data.data[0].owned_by, 'opencode');
+  });
+});
+
+test('家族只读端点：鉴权/Origin 围栏不变，响应是真实 kernel 版本信封', async () => {
+  await withServer(async ({ call }) => {
+    const auth = { Authorization: `Bearer ${KEY}` };
+    assert.equal((await call('/family/health')).status, 401);
+    assert.equal((await call('/family/health', { headers: { ...auth, Origin: 'http://evil.test' } })).status, 403);
+    assert.equal((await call('/family/health', { method: 'POST', headers: auth })).status, 404);
+    const health = JSON.parse((await call('/family/health', { headers: auth })).text);
+    assert.deepEqual(verifyEnvelope(health), { product: 'mobridge', phase: 'ready', message: '运行中' });
+    assert.throws(() => verifyEnvelope({ ...health, ts: health.ts - 60_000 }), /信封已过期/);
+    const catalog = JSON.parse((await call('/family/models', { headers: auth })).text);
+    assert.deepEqual(verifyEnvelope(catalog), {
+      object: 'list', data: [{ id: 'OC · Big Pickle', object: 'model', owned_by: 'opencode', name: 'OC · Big Pickle' }],
+    });
+    assert.throws(() => verifyEnvelope({ ...catalog, v: catalog.v + 1 }), /协议版本不匹配/);
   });
 });
 

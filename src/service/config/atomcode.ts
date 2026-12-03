@@ -160,7 +160,7 @@ export function parseTomlScalars(text: string) {
   for (const line of String(text || '').split(/\r?\n/)) {
     const match = line.match(/^\s*([A-Za-z_][\w-]*)\s*=\s*(.*?)\s*$/);
     if (!match) continue;
-    let value = match[2];
+    let value: string | number | boolean = match[2];
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
     else if (/^-?\d+(?:\.\d+)?$/.test(value)) value = Number(value);
     else if (value === 'true' || value === 'false') value = value === 'true';

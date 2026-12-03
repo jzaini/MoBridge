@@ -22,7 +22,7 @@ export function fingerprint(model) {
   return [model.toolcall === true, model.reasoning === true, model.images === true, model.context ?? 0, model.output ?? 0].join('|');
 }
 
-export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, transientTtlMinutes = DEFAULT_TRANSIENT_TTL_MINUTES, rejectTtlMinutes = DEFAULT_REJECT_TTL_MINUTES, now = () => Date.now(), log = () => {} }) {
+export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, transientTtlMinutes = DEFAULT_TRANSIENT_TTL_MINUTES, rejectTtlMinutes = DEFAULT_REJECT_TTL_MINUTES, now = () => Date.now(), log = () => {} }: { file: string, okTtlMinutes?: number, transientTtlMinutes?: number, rejectTtlMinutes?: number, now?: () => number, log?: (message: string) => unknown }) {
   // 三个时长存在可变对象里而不是闭包常量：用户在设置里改完要立刻生效，
   // 但缓存条目不必因此重建——过期判断是每次 fresh() 现算的。
   const ttl = { okTtlMinutes, transientTtlMinutes, rejectTtlMinutes };
@@ -31,7 +31,7 @@ export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, 
     return (TRANSIENT.has(verdict.category) ? ttl.transientTtlMinutes : ttl.rejectTtlMinutes) * 60_000;
   };
   const entries = new Map();
-  let writes = Promise.resolve();
+  let writes: Promise<any> = Promise.resolve();
 
   const cache = {
     // 读缓存失败不是错误路径：最坏情况就是这一轮全量重测。
@@ -39,11 +39,11 @@ export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, 
       try {
         const document = JSON.parse(await fs.readFile(file, 'utf8'));
         if (document?.version !== VERSION || typeof document.entries !== 'object') return 0;
-        for (const [id, verdict] of Object.entries(document.entries ?? {})) {
+        for (const [id, verdict] of Object.entries(document.entries ?? {}) as Array<[string, any]>) {
           if (verdict && typeof verdict === 'object' && Number.isFinite(verdict.at)) entries.set(id, verdict);
         }
         return entries.size;
-      } catch (error) {
+      } catch (error: any) {
         if (error.code !== 'ENOENT') log(`判定缓存读取失败（按全量重测处理）：${error.message}`);
         return 0;
       }
@@ -59,7 +59,7 @@ export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, 
       entries.set(model.id, { ...verdict, fingerprint: fingerprint(model), at: verdict.at ?? now() });
       // 探测是并发跑的，写入串行化：后一次保存不能盖掉前一次。
       writes = writes.then(() => atomicWrite(file, JSON.stringify({ version: VERSION, entries: Object.fromEntries(entries) }, null, 2)))
-        .catch(error => log(`判定缓存写入失败：${error.message}`));
+        .catch((error: any) => log(`判定缓存写入失败：${error.message}`));
       return writes;
     },
     // 目录里已经没有的模型，判定留着只会让缓存越来越大。
@@ -69,14 +69,14 @@ export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, 
       for (const id of [...entries.keys()]) if (!alive.has(id)) { entries.delete(id); dropped += 1; }
       if (dropped) {
         writes = writes.then(() => atomicWrite(file, JSON.stringify({ version: VERSION, entries: Object.fromEntries(entries) }, null, 2)))
-          .catch(error => log(`判定缓存写入失败：${error.message}`));
+          .catch((error: any) => log(`判定缓存写入失败：${error.message}`));
       }
       return dropped;
     },
     size: () => entries.size,
     get: id => entries.get(id),
     // 设置面板改时长时调用：只换判定口径，已经攒下的结论继续留着。
-    configure({ okTtlMinutes: ok, transientTtlMinutes: transient, rejectTtlMinutes: reject } = {}) {
+    configure({ okTtlMinutes: ok, transientTtlMinutes: transient, rejectTtlMinutes: reject }: { okTtlMinutes?: number, transientTtlMinutes?: number, rejectTtlMinutes?: number } = {}) {
       if (Number.isFinite(ok)) ttl.okTtlMinutes = ok;
       if (Number.isFinite(transient)) ttl.transientTtlMinutes = transient;
       if (Number.isFinite(reject)) ttl.rejectTtlMinutes = reject;
@@ -87,7 +87,7 @@ export function createProbeCache({ file, okTtlMinutes = DEFAULT_OK_TTL_MINUTES, 
       const removed = entries.size;
       entries.clear();
       writes = writes.then(() => atomicWrite(file, JSON.stringify({ version: VERSION, entries: {} }, null, 2)))
-        .catch(error => log(`判定缓存写入失败：${error.message}`));
+        .catch((error: any) => log(`判定缓存写入失败：${error.message}`));
       await writes;
       return removed;
     },

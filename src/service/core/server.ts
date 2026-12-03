@@ -1,13 +1,14 @@
 import http from 'node:http';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { bearerOf, envelope, tokenEquals } from '@mofamily/kernel';
+import { FAMILY_PRODUCT_ID } from './family.ts';
 import { clientModelID } from '../domain/model-status.ts';
 import { prepare, sendSSE, BridgeError } from '../domain/protocol.ts';
 
 // 本地转发口只服务于本机的原生客户端：Bearer 口令用定时安全比较，
 // 浏览器来源一律拒绝（同源脚本没有理由访问推理接口）。
 function authorized(req, key) {
-  const actual = Buffer.from(req.headers.authorization || ''), expected = Buffer.from(`Bearer ${key}`);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  return tokenEquals(bearerOf(req.headers.authorization) ?? '', key);
 }
 const MAX_BODY = 8 * 1024 * 1024;
 async function readBody(req) {
@@ -31,8 +32,8 @@ async function readBody(req) {
 }
 function json(res, status, data) { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); }
 
-export function createServer({ server = http.createServer(), key, selectModel, backend, getModels, refresh, importModels, removeImported, removeAllWrites, findConfig, setSystemProxy, setTarget, inspectTargets, saveSettings, autoLocatePath, clearCache, sensenova, atomcode, probe, stopProbes, status, onResult = () => {}, onActivity }) {
-  const active = new Set();
+export function createServer({ server = http.createServer(), key, selectModel, backend, getModels, refresh, importModels, removeImported, removeAllWrites, findConfig, setSystemProxy, setTarget, inspectTargets, saveSettings, autoLocatePath, clearCache, sensenova, atomcode, probe, stopProbes, status, onResult = (...args: any[]) => {}, onActivity } = {} as any) {
+  const active = new Set<any>();
   server.removeAllListeners('request');
   server.on('request', async (req, res) => {
     if (!authorized(req, key)) return json(res, 401, { error: { message: 'Local proxy API key required', type: 'authentication_error' } });
@@ -42,9 +43,15 @@ export function createServer({ server = http.createServer(), key, selectModel, b
     const controller = new AbortController(); active.add(controller);
     // 客户端断开要当成取消：继续跑下去只会浪费上游额度，还会把半途的结果当成完成。
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-    let heartbeat, model, started, streamStart, attempted = false, meta = {};
+    let heartbeat, model, started, streamStart, attempted = false, meta: any = {};
     try {
       if (req.method === 'GET' && route === '/health') return json(res, 200, status());
+      // 家族只读端点保持现有 /health、/v1/models 兼容，同时返回 kernel 版本信封。
+      if (req.method === 'GET' && route === '/family/health') {
+        const current = status();
+        return json(res, 200, envelope({ product: FAMILY_PRODUCT_ID, phase: current.phase, message: current.message }));
+      }
+      if (req.method === 'GET' && route === '/family/models') return json(res, 200, envelope({ object: 'list', data: getModels().map(m => ({ id: clientModelID(m), object: 'model', owned_by: 'opencode', name: clientModelID(m) })) }));
       if (req.method === 'GET' && route === '/v1/models') return json(res, 200, { object: 'list', data: getModels().map(m => ({ id: clientModelID(m), object: 'model', owned_by: 'opencode', name: clientModelID(m) })) });
       if (req.method === 'POST' && route === '/admin/probe') {        // 面板上的探测是用户明确要求重新验证的动作，所以忽略判定缓存（force）。
         const body = await readBody(req);
@@ -140,7 +147,7 @@ export function createServer({ server = http.createServer(), key, selectModel, b
         sendSSE(res, result, body.stream_options?.include_usage, !!streamStart);
       }
       else json(res, 200, result);
-    } catch (e) {
+    } catch (e: any) {
       if (controller.signal.aborted) return;
       const message = e.name === 'TimeoutError' ? 'Model request timed out' : e.message;
       if (attempted) await onResult(model || null, false, message, e.status, e.code, Math.round(performance.now() - started), 'request', undefined, meta);
@@ -152,6 +159,6 @@ export function createServer({ server = http.createServer(), key, selectModel, b
   // 请求头 15 秒、整请求 20 秒：管理接口都是本地快操作，慢的只有推理，
   // 而推理那条路自己持有取消信号，不靠这个超时。
   server.requestTimeout = 20000; server.headersTimeout = 15000;
-  server.abortAll = () => { for (const c of active) c.abort(); };
+  (server as any).abortAll = () => { for (const c of active) c.abort(); };
   return server;
 }

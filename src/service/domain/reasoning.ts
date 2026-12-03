@@ -3,7 +3,7 @@ const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export function reasoningEfforts(model) {
   if (!model.reasoning) return {};
-  return Object.fromEntries(Object.entries(model.variants ?? {})
+  return Object.fromEntries(Object.entries((model.variants ?? {}) as Record<string, { disabled?: boolean, reasoningEffort?: string }>)
     .filter(([, options]) => !options.disabled && EFFORTS.includes(options.reasoningEffort))
     .map(([variant, options]) => [options.reasoningEffort, variant]));
 }

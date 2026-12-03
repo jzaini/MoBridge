@@ -14,7 +14,7 @@ export function modelResult(ok, message = '', status, code) {
 
 // 一次请求的结果是"这一次调用的观察"，不是对模型能力的判定：
 // 工具数、被拦下的本地动作、步骤数、转交出去的动作都只是记录，能力标签只来自检测。
-export function withRequestMeta(result, meta = {}) {
+export function withRequestMeta(result: any, meta: any = {}) {
   if (!meta || typeof meta !== 'object') return result;
   if (Number.isInteger(meta.calls)) result.calls = meta.calls;
   if (Number.isInteger(meta.nativeAttempts)) result.nativeAttempts = meta.nativeAttempts;

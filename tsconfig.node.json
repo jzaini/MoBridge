@@ -4,15 +4,39 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
-    "types": ["node"],
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
     "strict": true,
     "noEmit": false,
-    "emitDeclarationOnly": false,
+    "emitDeclarationOnly": true,
     "outDir": "./out/tsbuildinfo-node",
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "paths": { "@shared/*": ["./src/shared/*"] }
+    "paths": {
+      "@mofamily/kernel": [
+        "./../../../../15_mofamily/mokernel"
+      ],
+      "@shared/*": [
+        "./src/shared/*"
+      ]
+    },
+    "allowImportingTsExtensions": true,
+    "noImplicitAny": false,
+    "strictNullChecks": false
   },
-  "include": ["src/main/**/*", "src/preload/**/*", "src/shared/**/*", "electron.vite.config.ts"]
+  "references": [
+    {
+      "path": "./tsconfig.shared.json"
+    }
+  ],
+  "include": [
+    "src/main/**/*",
+    "src/preload/**/*",
+    "src/service/**/*",
+    "electron.vite.config.ts"
+  ]
 }

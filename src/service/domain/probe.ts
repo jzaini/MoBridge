@@ -28,7 +28,7 @@ export function probeBody(model, token) {
 export function judgeProbe(response, token) {
   const calls = response?.choices?.[0]?.message?.tool_calls;
   if (!calls?.length) throw new BridgeError('模型只返回了文本，没有产生任何动作', 502, 'no_action');
-  let args = {};
+  let args: Record<string, any> = {};
   try { args = JSON.parse(calls[0].function?.arguments || '{}'); } catch {}
   // 动作与请求不符不算"格式不兼容"：信封是合法的，错的是动作。
   // 它必须如实报告为语义没命中，并把真正回来的名字留作证据。
@@ -59,7 +59,7 @@ export async function probeModel({ complete, retries = 1 }) {
       return response;
     } catch (error) {
       lastError = error;
-      if (attempt >= retries || !RETRYABLE_PROBE.has(error.code)) throw error;
+      if (attempt >= retries || !RETRYABLE_PROBE.has((error as { code?: string }).code)) throw error;
     }
   }
   throw lastError;

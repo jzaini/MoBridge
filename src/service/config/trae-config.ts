@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import * as nodeModule from 'node:module';
 const require_ = nodeModule.createRequire(import.meta.url);
 import { spawn } from 'node:child_process';
+import { pruneByOwner } from '@mofamily/kernel';
 import { SOURCE_OWNERS, OWNER_FIELD } from '../sync/sync.ts';
 import { replaceWithRetry } from '../sync/atomic.ts';
 // sql.js 是编译成 WASM 的真 SQLite：Electron 33 自带的 Node 20 没有 node:sqlite，
@@ -74,7 +75,7 @@ export async function resolveTraeState(options: Parameters<typeof traeCandidates
 
 // 单个模型条目：逐字段照抄 Trae 原生落盘形状；缺的字段省略，
 // 与样本里「未开启思考的模型」不带 reasoning 字段的行为一致。
-export function traeModelEntry(model, baseUrl, key, { idOf = (m: { upstream: string }) => m.upstream, labelOf = (m: { id: string }) => m.id, owner } = {}) {
+export function traeModelEntry(model: any, baseUrl: string, key: string, { idOf = (m: { upstream: string }) => m.upstream, labelOf = (m: { id: string }) => m.id, owner }: { idOf?: (m: { upstream: string }) => string, labelOf?: (m: { id: string }) => string, owner?: string } = {}) {
   const upstreamId = idOf(model);
   const name = `custom_openai_compatible//${upstreamId}`;
   const context = Number(model.context) > 0 ? Math.floor(Number(model.context)) : 200000;
@@ -134,17 +135,17 @@ function isOwnedEntry(entry: unknown, owner: string) {
  * 模式数组——多出来的只是让该模型在更多场景可选，不改变既有条目。
  * 名字冲突让位给用户：同 name 的非自有条目已存在时跳过（宁可少一个不覆盖）。
  */
-export function mergeTraeModelMap(map: Record<string, unknown>, models, baseUrl, key, { owner, idOf, labelOf } = {}) {
+export function mergeTraeModelMap(map: Record<string, unknown>, models: any[], baseUrl: string, key: string, { owner, idOf, labelOf }: { owner?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const resolvedOwner = owner || SOURCE_OWNERS.opencode;
   const out: Record<string, unknown> = {};
   let touched = 0;
   for (const [mode, list] of Object.entries(map)) {
     if (!Array.isArray(list)) { out[mode] = list; continue; }
-    const kept = list.filter(entry => !isOwnedEntry(entry, resolvedOwner));
+    const kept = pruneByOwner(list, resolvedOwner, OWNER_FIELD).kept;
     const names = new Set(kept.map(entry => String((entry as Record<string, unknown>)?.name || '')));
     const entries = models
       .map(model => traeModelEntry(model, baseUrl, key, { idOf, labelOf, owner: resolvedOwner }))
-      .filter(entry => !names.has(entry.name));
+      .filter(entry => !names.has(String((entry as any).name)));
     out[mode] = [...kept, ...entries];
     if (entries.length || kept.length !== list.length) touched += 1;
   }
@@ -258,11 +259,9 @@ function parseMapText(text: string, key: string) {
  * DB 里一份键都没有且要写入时：说明 Trae 还没生成过模型清单（没打开过模型面板），
  * 明确报错而不是凭空造一份应用可能不认的键。
  */
-export async function syncTraeModels(models, baseUrl, key, { file, owner, allowEmpty = true, idOf, labelOf } = {}) {
+export async function syncTraeModels(models: any[], baseUrl: string, key: string, { file, owner, allowEmpty = true, idOf, labelOf }: { file?: string, owner?: string, allowEmpty?: boolean, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const resolvedOwner = owner || SOURCE_OWNERS.opencode;
   const target = file || (await resolveTraeState()).file;
-  const running = await traeRunning();
-  if (running) throw new Error(`检测到 ${running} 正在运行：Trae 会用内存里的清单覆盖外部改动，请先完全退出 Trae 再写入`);
   if (!await fs.stat(target).catch(() => null)) {
     if (!models.length && allowEmpty) return { changed: false, count: 0, target: 'trae', file: target };
     throw new Error('未找到 Trae 的 state.vscdb；请先启动一次 Trae CN（%APPDATA%/Trae CN）');
@@ -294,6 +293,8 @@ export async function syncTraeModels(models, baseUrl, key, { file, owner, allowE
       if (text !== row.text) changedKeys.push({ key: row.key, text });
     }
     if (!changedKeys.length) return { changed: false, count: models.length, target: 'trae', file: target };
+    const running = await traeRunning();
+    if (running) throw new Error(`检测到 ${running} 正在运行：Trae 会用内存里的清单覆盖外部改动，请先完全退出 Trae 再写入`);
     const fresh = await fs.readFile(target);
     if (Buffer.compare(raw, fresh) !== 0) throw new Error('Trae 数据库在写入过程中被修改，请重试');
     const backup = `${target}.mobridge-${Date.now()}.bak`;

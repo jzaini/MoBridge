@@ -67,7 +67,7 @@ export async function searchConfig(backend, models, roots, signal, validate = va
       if (candidates.size) return { candidates: ranked(), errors };
     } catch (error) {
       if (signal?.aborted) throw error;
-      errors.push(`${model.name || model.id}: ${error.message}`);
+      errors.push(`${model.name || model.id}: ${(error as Error).message}`);
     } finally {
       if (route) {
         await backend.request(`${route}/abort`, 'POST', {}, undefined, 5000).catch(() => {});

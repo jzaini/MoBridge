@@ -134,6 +134,19 @@ test('包装错误识别：参数错误与三方请求失败命中，正常回�
   assert.equal(wrappedUpstreamError(null), null);
 });
 
+test('probePlanModels：gateway 兜底也遵守并发上限', async () => {
+  let active = 0, peak = 0;
+  const fetchImpl = async () => {
+    active += 1; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    active -= 1;
+    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: 'OK' } }] }) };
+  };
+  const results = await probePlanModels('https://gateway.test', 'token', [{ upstream: 'a' }, { upstream: 'b' }, { upstream: 'c' }], { fetchImpl, concurrency: 2 });
+  assert.equal(peak, 2);
+  assert.equal(Object.keys(results).length, 3);
+});
+
 test('模型可用性探测：哨兵词命中=可用，包装错误=拒绝，网络故障=不下结论', async () => {
   const fetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);

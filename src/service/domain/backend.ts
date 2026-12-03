@@ -10,10 +10,10 @@ export const nativePermissions = { '*': 'ask', question: 'deny', websearch: 'den
 
 // "免费"由价格判定，不由名字判定：输入/输出/缓存读写全为 0 才算，
 // 并且排除已被标记 deprecated 的模型（它们仍会出现在目录里，但已经路由不到）。
-export function freeModels(providers) {
+export function freeModels(providers: any) {
   const provider = providers.all?.find(p => p.id === 'opencode');
   if (!provider) throw new Error('OpenCode provider missing');
-  return Object.entries(provider.models).filter(([, m]) => {
+  return Object.entries(provider.models as Record<string, any>).filter(([, m]) => {
     const c = m.cost;
     return c && c.input === 0 && c.output === 0 && (c.cache?.read ?? 0) === 0 && (c.cache?.write ?? 0) === 0
       && m.capabilities?.output?.text !== false && m.status !== 'deprecated';
@@ -29,20 +29,31 @@ export function shrinkPermission(value, limit = 400) {
   return value;
 }
 
-function allowedTools(request) {
+function allowedTools(request: any) {
   return request.choice === 'none' ? [] : request.tools.filter(t => !request.forced || t.function.name === request.forced);
 }
 
 export class Backend {
-  constructor(base, password, timeout, log = () => {}) {
+  base: string
+  password: string
+  timeout: number | null
+  log: (msg: string) => unknown
+  active: Map<string, any>
+  events: AbortController | null
+  toolParts: Map<string, any>
+  pendingApprovals: Map<string, any>
+  usageBySession: Map<string, any>
+  translator: ((...args: any[]) => string | null) | null
+
+  constructor(base: string, password: string, timeout: number | null, log: (msg: string) => unknown = () => {}) {
     Object.assign(this, { base, password, timeout, log, active: new Map(), events: null, toolParts: new Map(), pendingApprovals: new Map(), usageBySession: new Map(), translator: null });
   }
   headers() {
     return { 'Content-Type': 'application/json', Authorization: `Basic ${Buffer.from(`opencode:${this.password}`).toString('base64')}` };
   }
-  async request(route, method = 'GET', body, signal, timeout = this.timeout) {
+  async request(route: string, method = 'GET', body?: any, signal?: AbortSignal, timeout: number | null = this.timeout) {
     const requestSignal = timeout == null ? signal : AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
-    return new Promise((resolve, reject) => {
+    return new Promise<any>((resolve, reject) => {
       // 推理请求没有代理层给的截止时间，也不能让 HTTP 客户端自己加个隐式响应超时。
       const req = httpRequest(this.base + route, {
         method, signal: requestSignal, headers: this.headers(),
@@ -73,7 +84,7 @@ export class Backend {
     (async () => {
       while (!controller.signal.aborted) {
         try { await this.streamEvents(controller.signal); }
-        catch (e) { if (controller.signal.aborted) return; this.log(`Event stream error: ${e.message}`); }
+        catch (e) { if (controller.signal.aborted) return; this.log(`Event stream error: ${(e as Error).message}`); }
         await delay(1000, undefined, { signal: controller.signal, ref: false }).catch(() => {});
       }
     })().catch(() => {});
@@ -82,8 +93,8 @@ export class Backend {
     this.events?.abort();
     this.events = null;
   }
-  streamEvents(signal) {
-    return new Promise((resolve, reject) => {
+  streamEvents(signal?: AbortSignal) {
+    return new Promise<void>((resolve, reject) => {
       const req = httpRequest(this.base + '/event', { method: 'GET', signal, headers: { ...this.headers(), Accept: 'text/event-stream' } }, response => {
         if (response.statusCode !== 200) { response.resume(); return reject(new BridgeError(`Event stream HTTP ${response.statusCode}`, 502, 'event_stream_error')); }
         let buffer = '';
@@ -103,7 +114,7 @@ export class Backend {
       req.end();
     });
   }
-  handleEvent(wrapper) {
+  handleEvent(wrapper: any) {
     const event = wrapper?.payload ?? wrapper;
     if (['permission.asked', 'permission.updated'].includes(event?.type) && event.properties?.id)
       this.pendingApprovals.set(event.properties.id, event.properties);
@@ -121,7 +132,7 @@ export class Backend {
     const meta = sessionID ? this.active.get(sessionID) : undefined;
     if (!meta || typeof meta.activity !== 'function') return;
     const status = event.properties?.status;
-    const progress = { sessionID, model: meta.model, type: event.type, at: Date.now() };
+    const progress: Record<string, any> = { sessionID, model: meta.model, type: event.type, at: Date.now() };
     if (event.type === 'session.status' && status) {
       if (status.type === 'retry' || (status.type === 'busy' && (!meta.stage || meta.stage === 'retry'))) progress.status = status.type === 'busy' ? 'waiting' : 'retry';
       if (status.type === 'retry') Object.assign(progress, { attempt: status.attempt, message: status.message, next: status.next });
@@ -138,19 +149,19 @@ export class Backend {
     meta.activity(progress);
   }
 
-  progress(meta, status, extra = {}) {
+  progress(meta: any, status: string, extra: any = {}) {
     meta.stage = status;
     meta.activity?.({ sessionID: meta.sessionID, model: meta.model, type: 'bridge.phase', status, ...extra });
   }
 
-  async reject(permission, message, signal) {
+  async reject(permission: any, message: string, signal?: AbortSignal) {
     const result = await this.request(`/permission/${encodeURIComponent(permission.id)}/reply`, 'POST', { reply: 'reject', message }, signal, 5000);
     this.pendingApprovals.delete(permission.id);
     return result;
   }
   // 被拦下的调用名来自事件流；part 还在等审批时参数可能是空的，
   // 这种情况交给 handoffInput() 从审批载荷里补。
-  async blockedAction(callID, signal) {
+  async blockedAction(callID: string, signal?: AbortSignal) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const part = this.toolParts.get(callID);
       if (part?.tool) return part;
@@ -158,31 +169,31 @@ export class Backend {
     }
     return { failure: 'no event carried this call ID' };
   }
-  async pendingPermissions(sessionID, signal) {
+  async pendingPermissions(sessionID: string, signal?: AbortSignal) {
     const cached = () => [...this.pendingApprovals.values()].filter(p => p.sessionID === sessionID);
     let pending;
     try { pending = await this.request('/permission', 'GET', undefined, signal, 5000); }
-    catch (error) {
+    catch (error: any) {
       if (!signal?.aborted) this.log(`Permission monitor query failed: ${error.code || error.name}${error.status ? ` (HTTP ${error.status})` : ''}: ${error.message}`);
       return cached();
     }
     if (!Array.isArray(pending)) { this.log('Permission monitor query failed: non-array response'); return cached(); }
     return pending.filter(p => p.sessionID === sessionID);
   }
-  async handoffUsage(sessionID, signal) {
+  async handoffUsage(sessionID: string, signal?: AbortSignal) {
     // 先 abort 让被打断的助手消息收尾，否则会话清理会把它一起删掉、用量就查不到了。
     try {
       const messages = await this.request(`/session/${encodeURIComponent(sessionID)}/message?limit=1`, 'GET', undefined, signal, 5000);
       const info = Array.isArray(messages) ? messages.findLast(m => m.info?.role === 'assistant')?.info : undefined;
       if (info?.tokens) return info.tokens;
-    } catch (error) {
+    } catch (error: any) {
       if (!signal?.aborted) this.log(`Usage lookup failed: ${error.code || error.name}`);
     }
     return this.usageBySession.get(sessionID);
   }
   // 一条本机审批的两种归宿：拒绝，或转交给外部客户端。
   // 转交成功时返回 { handoff }，调用方据此结束本轮生成、直接拿它当答案。
-  async handlePermission(p, request, signal, rejected, meta) {
+  async handlePermission(p: any, request: any, signal: AbortSignal | undefined, rejected: Set<string>, meta: any) {
     const callID = p.tool?.callID;
     if (callID && rejected.has(callID)) return null;
     if (callID) rejected.add(callID);
@@ -221,7 +232,7 @@ export class Backend {
   // 给第二个模型的一份有界工作：把材料转成接收方期望的形状。
   // 结果仍由接收方自己的规则裁决，所以"翻译"永远不可能放宽可执行范围；
   // 任何不达标的情况都退回原始错误。
-  translate(request, shape, material, meta, blocked, signal) {
+  translate(request: any, shape: string, material: any, meta: any, blocked: any, signal?: AbortSignal) {
     const deadline = AbortSignal.timeout(20000);
     return repair({
       complete: inner => this.complete(inner, signal ? AbortSignal.any([deadline, signal]) : deadline, {
@@ -231,7 +242,7 @@ export class Backend {
             type: 'bridge.repair', status: 'repair', repairModel: inner.model.id, ...(progress.content ? { content: true } : {}) });
         } } : {}),
       }),
-      translator: (...args) => {
+      translator: (...args: any[]) => {
         const model = this.translator?.(...args);
         this.progress(meta, 'repair', { repairModel: model || null });
         return model;
@@ -246,7 +257,7 @@ export class Backend {
     });
   }
 
-  async complete(request, signal, meta = {}) {
+  async complete(request: any, signal?: AbortSignal, meta: any = {}) {
     meta.steps = 0; meta.nativeAttempts = 0; meta.permissions = [];
     // 本机工具一律要审批：会话级别的 permission 表就是围栏本身，适配器只会拒绝或转交。
     const session = await this.request('/session', 'POST', { title: 'MoBridge', permission: Object.entries(nativePermissions).map(([permission, action]) => ({ permission, pattern: '*', action })) }, signal);
@@ -257,7 +268,7 @@ export class Backend {
     this.watchEvents();
     this.progress(meta, 'waiting');
     const guard = new AbortController();
-    const rejected = new Set();
+    const rejected = new Set<string>();
     const guardSignal = AbortSignal.any([guard.signal, ...(signal ? [signal] : [])]);
     // 审批监视器与推理并行跑：它只负责"拒绝或转交"，
     // 查询失败绝不等于批准，本机动作会一直停在等待状态。
@@ -299,7 +310,7 @@ export class Backend {
         meta.steps += 1;
         this.progress(meta, attempt ? 'correcting' : 'waiting');
         this.usageBySession.set(session.id, undefined);
-        const response = await Promise.race([watch, this.request(`${route}/message`, 'POST', payload, signal, null)]);
+        const response = await Promise.race<any>([watch, this.request(`${route}/message`, 'POST', payload, signal, null)]);
         this.progress(meta, 'checking');
         let handoff = response?.handoff ?? null;
         if (!handoff) {
@@ -349,7 +360,7 @@ export class Backend {
           }
           message = request.chatOnly ? { role: 'assistant', content: text } : decode(text, request);
         }
-        catch (error) {
+        catch (error: any) {
           // 一次纠正、一次翻译、一次带诊断的重发：有界，而且只在已经失败的路径上发生。
           // 信封格式错和被输出上限截断都落到这里；"意外的本机活动"永远不落这里。
           if (request.chatOnly || signal?.aborted || !['invalid_model_output', 'invalid_tool_call', 'output_truncated'].includes(error.code)) throw error;
@@ -409,7 +420,7 @@ export class Backend {
       }
       // 取消要真的停掉后端的工作，不能只是把 HTTP 连接断开。
       if (!successful) await this.request(`${route}/abort`, 'POST', undefined, undefined, 5000).catch(() => {});
-      await this.request(route, 'DELETE', undefined, undefined, 5000).catch(e => console.error('Session cleanup failed:', e.code || e.name));
+      await this.request(route, 'DELETE', undefined, undefined, 5000).catch((e: any) => console.error('Session cleanup failed:', e.code || e.name));
     }
   }
 }

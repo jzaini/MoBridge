@@ -74,16 +74,17 @@ export async function probeModel(
 // 单个模型挂掉不该让整页显示「Key 无效」。
 export async function validateKey(
   key: string,
-  { baseUrl, preferred = DEFAULT_PROBE_MODEL, timeoutMs }: { baseUrl?: string, preferred?: string, timeoutMs?: number } = {},
+  { baseUrl, preferred = DEFAULT_PROBE_MODEL, timeoutMs, signal = null }: { baseUrl?: string, preferred?: string, timeoutMs?: number, signal?: AbortSignal | null } = {},
 ) {
   const order = [preferred, ...chatModels().map(model => model.upstream)].filter((id, index, all) => id && all.indexOf(id) === index);
   const attempts: SensenovaProbeResult[] = [];
   for (const upstream of order) {
-    const result = await probeModel(key, upstream, { baseUrl, timeoutMs });
+    const result = await probeModel(key, upstream, { baseUrl, timeoutMs, signal });
     attempts.push(result);
     if (result.ok) return { ok: true, model: upstream, latencyMs: result.latencyMs, fallback: upstream !== preferred, preferred, attempts };
     // 鉴权类失败换模型也没意义，立刻停：省时间也让错误原因更准。
     if (result.code === 'auth') return { ok: false, model: upstream, error: result.error, code: result.code, attempts };
+    if (result.code === 'stopped') return { ok: false, model: upstream, error: result.error, code: result.code, attempts };
   }
   return { ok: false, model: order[0] ?? null, error: attempts.at(-1)?.error || '所有探活模型均失败', code: attempts.at(-1)?.code || 'unknown', attempts };
 }
@@ -92,7 +93,7 @@ export async function validateKey(
 export async function probeAll(
   key: string,
   models: SensenovaModel[],
-  { baseUrl, only = null as string[] | null, timeoutMs, concurrency = 6, shouldStop = null as (() => boolean) | null, signal = null as AbortSignal | null, onProgress = null as ((done: number, total: number) => void) | null } = {},
+  { baseUrl, only = null as string[] | null, timeoutMs, concurrency = 6, shouldStop = null as (() => boolean) | null, signal = null as AbortSignal | null, onProgress = null as ((done: number, total: number) => void) | null } : { baseUrl?: string, only?: string[] | null, timeoutMs?: number, concurrency?: number, shouldStop?: (() => boolean) | null, signal?: AbortSignal | null, onProgress?: ((done: number, total: number) => void) | null } = {},
 ) {
   const wanted = only && only.length ? new Set(only) : null;
   const results: Record<string, SensenovaProbeResult> = {};
