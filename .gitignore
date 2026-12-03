@@ -16,3 +16,6 @@ package-lock.json
 
 # 站内检索索引缓存(本地有用,不入库)
 docs/.zvec-grep/
+
+# tsc 增量编译缓存
+*.tsbuildinfo

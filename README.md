@@ -52,16 +52,14 @@ Electron 壳层(主进程/preload/渲染层)+ 纯 Node 服务层(由主进程 fo
 
 ## 文档
 
-- [墨家族设计参照手册](docs/墨家族设计参照手册.md) —— 视觉/交互/架构规范,家族其它产品开发参照
-- [踩坑复盘与防再犯手册](docs/踩坑复盘与防再犯手册.md) —— 129 条实测踩坑记录 + 新 Electron 项目开工 Checklist
-- [更新日志](docs/CHANGELOG.md) —— 各版本变更明细(应用内 设置 → 更新日志 也可查看)
+- [更新日志](CHANGELOG.md) —— 各版本变更明细(应用内 设置 → 更新日志 也可查看)
 
 ## 开发
 
 ```bash
 npm install        # 依赖(需要 Node 22+)
 npm run dev        # 开发模式(HMR)
-npm test           # 服务层单测 150 条
+npm test           # 服务层单测
 npm run typecheck  # vue-tsc + tsc 双工程检查
 npm run build:win  # NSIS 安装包(发版)
 ```
