@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { OWNER as KERNEL_OWNER, pruneByOwner } from '@mofamily/kernel';
 import { workBuddyReasoning } from '../domain/reasoning.ts';
 import { clientModelID } from '../domain/model-status.ts';
 import { replaceWithRetry } from './atomic.ts';
@@ -11,11 +12,12 @@ import { parseJson } from './json.ts';
 //
 // 标记必须「按来源」区分：OpenCode、AtomCode、日日新三路模型会写进同一份
 // models.json，如果共用一个标记，任何一路写入都会把另外两路的条目当成自己的旧条目擦掉。
-export const OWNER = 'mobridge-v1';
+// 外部文件里的历史值保持不动，否则旧条目会失去归属；命名空间统一取自 kernel。
+export const OWNER = `${KERNEL_OWNER.mobridge}-v1`;
 export const SOURCE_OWNERS = {
   opencode: OWNER,
-  atomcode: 'mobridge-atomcode-v1',
-  sensenova: 'mobridge-sensenova-v1',
+  atomcode: `${KERNEL_OWNER.mobridge}-atomcode-v1`,
+  sensenova: `${KERNEL_OWNER.mobridge}-sensenova-v1`,
 } as const;
 export type SourceKind = keyof typeof SOURCE_OWNERS;
 export const OWNER_FIELD = 'mobridgeOwner';
@@ -47,7 +49,11 @@ export function mergeModels(document, models, endpoint, key, { allowEmpty = fals
   if (!models.length && !allowEmpty) throw new Error('Empty model discovery; existing configuration preserved');
   const list = Array.isArray(document) ? document : document?.models;
   if (!Array.isArray(list)) throw new Error('Unrecognized WorkBuddy models.json; left unchanged');
-  const kept = list.filter(m => !isOwnedEntry(m, owner));
+  const { kept: currentKept, removed } = pruneByOwner(list, owner, OWNER_FIELD);
+  // kernel 按当前字段精确摘除；WorkBuddy 的旧字段继续迁移，但不扩散到其它产品格式。
+  const legacyRemoved = currentKept.filter(m => LEGACY_OWNER_FIELDS.some(field => m?.[field] === owner));
+  const kept = currentKept.filter(m => !legacyRemoved.includes(m));
+  const ownedOld = [...removed, ...legacyRemoved];
   const conflicts = new Set(kept.map(m => m.id));
   const entries = models.filter(m => !conflicts.has(m.id) && !conflicts.has(clientId(m))).map(m => ({
     id: clientId(m), name: labelOf ? labelOf(m) : clientId(m), vendor: 'Custom', url: endpoint, apiKey: key,
@@ -62,7 +68,7 @@ export function mergeModels(document, models, endpoint, key, { allowEmpty = fals
   // 对象形态里可能还有一份可用的 id 列表：旧的自有条目要摘掉，新的补进去，
   // 用户自己加进这份列表的 id 保持原样。
   if (Array.isArray(document.availableModels)) {
-    const old = new Set(list.filter(m => isOwnedEntry(m, owner) && !kept.includes(m)).map(m => m.id));
+    const old = new Set(ownedOld.map(m => m.id));
     updated.availableModels = [...new Set([...document.availableModels.filter(id => !old.has(id)), ...entries.map(m => m.id)])];
   }
   return updated;
@@ -82,7 +88,7 @@ export async function pruneBackups(file, keep = 5) {
   } catch {}
 }
 
-export async function syncModels(file, models, endpoint, key, options = {}) {
+export async function syncModels(file, models, endpoint, key, options: { owner?: string, requireExisting?: boolean, [key: string]: unknown } = {}) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const lockFile = `${file}.mobridge.lock`;
   await fs.stat(lockFile).then(async stat => {

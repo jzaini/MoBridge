@@ -17,7 +17,15 @@ import { copyFile, mkdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 
+const require_ = createRequire(import.meta.url)
+// 家族工作区可直接引用 kernel 的已构建产物；正常安装依赖时优先使用 node_modules。
+// 这里只做解析，不安装/复制依赖，也不伪造 kernel 实现。
+let kernelEntry
+try { kernelEntry = require_.resolve('@mofamily/kernel') }
+catch { kernelEntry = path.resolve('../../../../15_mofamily/mokernel/dist/index.js') }
+
 await build({
+  alias: { '@mofamily/kernel': kernelEntry },
   entryPoints: ['src/service/core/main.ts'],
   bundle: true,
   platform: 'node',
@@ -41,7 +49,6 @@ await build({
 // 开发态没有 out 也可以跑：trae-config 会回落到 node_modules 里的 dist 副本。
 // 注意不能 resolve('sql.js/package.json')——它的 exports 映射没有放行这个子路径，
 // 会直接 ERR_PACKAGE_PATH_NOT_EXPORTED；从主入口（dist/sql-wasm.js）反推 dist 目录。
-const require_ = createRequire(import.meta.url)
 const wasmSource = path.join(path.dirname(require_.resolve('sql.js')), 'sql-wasm.wasm')
 await mkdir('out/service', { recursive: true })
 await copyFile(wasmSource, path.join('out/service', 'sql-wasm.wasm'))

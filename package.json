@@ -14,11 +14,12 @@
     "build:win": "npm run build:pack",
     "build:pack": "npm run build && node scripts/build-win.mjs",
     "build:win:portable": "npm run build && electron-builder --win portable --x64 --publish never",
-    "test": "node --experimental-strip-types --test \"test/**/*.test.js\"",
+    "test": "node --import ./test/kernel-loader.mjs --experimental-strip-types --test \"test/**/*.test.js\"",
     "icons": "node scripts/rasterize-icons.mjs",
-    "typecheck": "vue-tsc --noEmit -p tsconfig.web.json --composite false && tsc --noEmit -p tsconfig.node.json --composite false"
+    "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json"
   },
   "dependencies": {
+    "@mofamily/kernel": "file:../../../../15_mofamily/mokernel",
     "sql.js": "^1.17.0",
     "tar": "^7.5.22",
     "undici": "^7.30.0",
@@ -57,7 +58,7 @@
         "to": "icon.png"
       },
       {
-        "from": "docs/CHANGELOG.md",
+        "from": "CHANGELOG.md",
         "to": "changelog.md"
       }
     ],

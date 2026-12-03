@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { OWNER as KERNEL_OWNER, pruneByOwner } from '@mofamily/kernel';
 import { atomicWrite, pruneBackups, OWNER, OWNER_FIELD } from '../sync/sync.ts';
 
 // 墨坊（jzWorkBuddy / ai-coding-tool-ts）侧没有「一整份模型清单」的文件：
@@ -8,7 +9,8 @@ import { atomicWrite, pruneBackups, OWNER, OWNER_FIELD } from '../sync/sync.ts';
 // 所以这里的写入形态是「在数组里维护一条属于本产品的 provider」：
 //   - 只增删带 owner 标记的那一条，用户自己写的 provider 一律原样保留；
 //   - 绝不擅自改 activeProvider（那是用户当前用哪家的选择，不属于我们该动的范围）。
-export const PROVIDER_ID = 'mobridge';
+export const PROVIDER_ID = KERNEL_OWNER.mobridge;
+const PROVIDER_NAMESPACE = `${KERNEL_OWNER.mobridge}-`;
 const PROVIDER_NAME = '墨桥 · OpenCode';
 const PROVIDER_DESCRIPTION = '墨桥本机转发（127.0.0.1）；关闭墨桥后此 provider 不可用。';
 
@@ -55,8 +57,8 @@ function isOwned(entry, owner = OWNER) {
 // contextWindow / reasoningEfforts 是墨坊 v2 起认识的扩展字段：目录里有就带上，
 // 墨坊设置页展示"上下文窗口 / 思考强度"，调用时把选中的档位映射成 reasoning_effort。
 // 旧版墨坊不认识这两个键只会忽略，写入永远向后兼容。
-export function mofangModelEntry(model, { idOf = m => m.id, labelOf = m => m.name || m.id } = {}) {
-  const entry = {
+export function mofangModelEntry(model: any, { idOf = m => m.id, labelOf = m => m.name || m.id }: { idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
+  const entry: Record<string, any> = {
     id: idOf(model),
     name: labelOf(model),
     isVision: model.images === true,
@@ -66,7 +68,7 @@ export function mofangModelEntry(model, { idOf = m => m.id, labelOf = m => m.nam
   return entry;
 }
 
-export function mofangProvider(models, endpoint, key, { providerId = PROVIDER_ID, owner = OWNER, name = PROVIDER_NAME, idOf, labelOf } = {}) {
+export function mofangProvider(models: any[], endpoint: string, key: string, { providerId = PROVIDER_ID, owner = OWNER, name = PROVIDER_NAME, idOf, labelOf }: { providerId?: string, owner?: string, name?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   return {
     id: providerId,
     name,
@@ -89,19 +91,23 @@ export function mofangProvider(models, endpoint, key, { providerId = PROVIDER_ID
 // owner 会把它当用户自建、报 MOFANG_ID_CONFLICT，从此永远写不进去（用户实锤：
 // activeProvider=mobridge-sensenova 的条目就没有 owner 字段）。同 id 且 id 在命名空间内
 // 的一律按「迁移」处理：替换成带 owner 的新形状；只有用户自建 id（非 mobridge 前缀）才冲突让位。
-export function mergeProvider(document, provider, { providerId = PROVIDER_ID, owner = OWNER } = {}) {
+export function mergeProvider(document, provider, { providerId = PROVIDER_ID, owner = OWNER }: { providerId?: string, owner?: string } = {}) {
   const list = Array.isArray(document?.providers) ? document.providers : null;
   if (!list) throw new Error('不是受支持的墨坊 config.json 格式（缺少 providers 数组）');
   const existing = list.find(entry => entry?.id === providerId);
   const oursByContract = !!existing && (isOwned(existing, owner)
-    || (typeof providerId === 'string' && providerId.startsWith('mobridge')));
+    || providerId === KERNEL_OWNER.mobridge || providerId.startsWith(PROVIDER_NAMESPACE));
   if (provider !== null && existing && !oursByContract) {
     const error = new Error(`墨坊配置里已存在用户自建的 ${providerId} provider，为避免覆盖已跳过写入`);
     (error as Error & { code?: string }).code = 'MOFANG_ID_CONFLICT';
     throw error;
   }
-  const kept = list.filter(entry => !isOwned(entry, owner) && entry?.id !== providerId);
+  if (provider === null && existing && !oursByContract) return document;
+  const pruned = pruneByOwner(list, owner, OWNER_FIELD).kept;
+  const kept = pruned.filter(entry => entry?.id !== providerId);
   if (provider === null) return { ...document, providers: kept };
+  const selected = typeof existing?.model === 'string' ? existing.model : null;
+  if (selected && provider.models.some((model: any) => model.id === selected)) provider = { ...provider, model: selected };
   return { ...document, providers: [...kept, provider] };
 }
 
@@ -119,9 +125,9 @@ export function inspectOwned(document, { owner = OWNER } = {}) {
 
 // 写入墨坊配置。models 为空 = 收摊，只摘自己的 provider。
 // 与其它目标保持同一套规矩：内容相同不写、写前备份、原子替换、写前再读一次防并发覆盖。
-export async function syncMofangProvider(models, endpoint, key, { file, allowEmpty = false, providerId = PROVIDER_ID, owner = OWNER, name = PROVIDER_NAME, idOf, labelOf } = {}) {
+export async function syncMofangProvider(models: any[], endpoint: string, key: string, { file, allowEmpty = false, providerId = PROVIDER_ID, owner = OWNER, name = PROVIDER_NAME, idOf, labelOf }: { file?: string, allowEmpty?: boolean, providerId?: string, owner?: string, name?: string, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const target = file || (await resolveMofangConfig()).file;
-  const old = await fs.readFile(target, 'utf8').catch(error => {
+  const old = await fs.readFile(target, 'utf8').catch((error: { code?: string }) => {
     if (error.code === 'ENOENT') return null;
     throw error;
   });
@@ -136,7 +142,7 @@ export async function syncMofangProvider(models, endpoint, key, { file, allowEmp
   const provider = models.length ? mofangProvider(models, endpoint, key, { providerId, owner, name, idOf, labelOf }) : null;
   let merged;
   try { merged = mergeProvider(document, provider, { providerId, owner }); }
-  catch (error) {
+  catch (error: any) {
     if (error.code === 'MOFANG_ID_CONFLICT') return { changed: false, count: 0, target: 'mofang', file: target, conflict: true, message: error.message };
     throw error;
   }
