@@ -28,7 +28,7 @@ let log: WriteStream | undefined
 let quitting = false
 // 退出确认：before-quit 里挂起，等渲染层确认弹窗经 quit-confirm/quit-cancel 回话。
 // 声明在模块级——action()（早于 before-quit 注册）也要能碰它。
-let quitResolver: ((decision: { remove: boolean } | null) => void) | null = null
+let quitResolver: ((decision: { remove: boolean, cancelled?: boolean } | null) => void) | null = null
 let mayQuit = false
 let actionBusy: string | false = false
 let state: ServiceState = { phase: 'starting', message: '正在启动隔离模型服务', models: [], modelResults: {} }
@@ -225,7 +225,7 @@ async function callService(name: string, body: Record<string, unknown> = {}): Pr
 async function action(name: ActionName, value: unknown): Promise<Record<string, unknown>> {
   // 退出确认的两条回调：渲染层的确认弹窗点完按钮回这里，唤醒 before-quit 里等决定的流程。
   if (name === 'quit-confirm') { quitResolver?.({ remove: (value as { remove?: boolean })?.remove === true }); return {} }
-  if (name === 'quit-cancel') { quitResolver?.(null); return {} }
+  if (name === 'quit-cancel') { quitResolver?.({ remove: false, cancelled: true }); return {} }
   // 引导式接入（Trae）的"复制密钥"：口令照旧不下发到页面，只进剪贴板。
   if (name === 'copy-bridge-key' || name === 'copy-sensenova-key' || name === 'copy-atomcode-key') {
     const fileMap: Record<string, string> = { 'copy-bridge-key': 'api-key', 'copy-sensenova-key': 'sensenova.key', 'copy-atomcode-key': 'atomcode-key' }
@@ -560,16 +560,21 @@ else {
     quitStage = 'confirming'
     void (async () => {
       // 交给渲染层弹 Naive UI 确认框；页面不在（托盘退出且从未开窗）就直接退。
-      let decision: { remove: boolean } | null = null
+      let decision: { remove: boolean, cancelled?: boolean } | null = null
       const bridgeCount = bridgeDependentCount()
       if (window && !window.isDestroyed()) {
-        const decided = await new Promise<{ remove: boolean } | null>(resolve => {
+        const decided = await new Promise<{ remove: boolean, cancelled?: boolean } | null>(resolve => {
           quitResolver = resolve
           window!.webContents.send('quit-request', { bridgeCount, target: state.target || 'workbuddy' })
           // 页面 15 秒不答（卡死/后台节流）按"直接退出"走，别让用户被锁死。
           setTimeout(() => { if (quitResolver === resolve) { quitResolver = null; resolve(null) } }, 15000)
         })
         quitResolver = null
+        if (decided?.cancelled) {
+          // 用户点了取消：留在应用。quitStage 归位，下次关闭重新走确认。
+          quitStage = 'none'
+          return
+        }
         decision = decided ?? { remove: false }
       } else {
         decision = { remove: false }
