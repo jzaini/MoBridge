@@ -9,6 +9,21 @@ import { validateModelsFile, resolveModelsFile } from '../../src/service/config/
 const clientModel = (name, extra = {}) => ({ id: `opencode/${name}`, name, images: false, toolcall: true, reasoning: true, variants: {}, ...extra });
 const ENDPOINT = 'http://127.0.0.1:41980/v1/chat/completions';
 
+test('owner 命名空间取自 kernel，历史值保持不变且按来源精确摘除', async () => {
+  const { OWNER: kernelOwner } = await import('@mofamily/kernel');
+  assert.equal(OWNER, `${kernelOwner.mobridge}-v1`);
+  const document = [
+    { id: 'old-current', [OWNER_FIELD]: 'mobridge-v1' },
+    { id: 'old-legacy', buddyBridgeOwner: 'mobridge-v1' },
+    { id: 'other-source', [OWNER_FIELD]: 'mobridge-atomcode-v1' },
+    { id: 'other-product', owner: 'momemo' },
+    { id: 'user' },
+  ];
+  const merged = mergeModels(document, [clientModel('Fresh')], ENDPOINT, 'k');
+  assert.deepEqual(merged.map(model => model.id), ['other-source', 'other-product', 'user', 'OC · Fresh']);
+  assert.equal(merged.find(model => model.id === 'OC · Fresh')[OWNER_FIELD], 'mobridge-v1');
+});
+
 test('合并保留用户条目、改写自有条目、并跳过 id 冲突', () => {
   const document = [
     { id: 'user-model', vendor: 'Custom', apiKey: 'sk-user' },
@@ -120,6 +135,7 @@ test('配置文件定位：显式路径优先，找不到返回 null 而不是�
   const file = path.join(dir, 'models.json');
   await fs.writeFile(file, '[]');
   assert.equal(await resolveModelsFile({ saved: file }), file);
+  assert.equal(await resolveModelsFile({ saved: file, env: { MOBRIDGE_MODELS_FILE: path.join(dir, 'other.json') } }), file);
   assert.equal(await resolveModelsFile({ saved: path.join(dir, 'gone.json') }), null);
   await fs.rm(dir, { recursive: true, force: true });
 });

@@ -56,7 +56,7 @@ function localDateFile(now = new Date()) {
  * 创建上报器。isEnabled 是活回调而不是布尔：设置面板改 ledgerEnabled 后立刻生效，
  * 不用重启服务。MOLENS_DATA_DIR 可把落盘指到别处（测试隔离用）。
  */
-export function createLedgerHook({ isEnabled = () => true } = {}) {
+export function createLedgerHook({ isEnabled = () => true }: { isEnabled?: () => boolean } = {}) {
   let dir;
   function inboundDir() {
     if (!dir) {

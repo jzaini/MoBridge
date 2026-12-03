@@ -49,7 +49,7 @@ export function runtimeCandidates(pkg = runtimePackage(), platform = process.pla
 
 // 运行时的获取顺序：先找本机现成的（并复制进托管目录），再问官方 npm 的最新版本；
 // 本机版本不比官方旧就直接用，旧了才下载。下载必须过 SHA-512，解压只取那一个二进制文件。
-export async function findRuntime(dataDir, updateStatus, options = {}) {
+export async function findRuntime(dataDir: string, updateStatus: (msg: string) => void, options: { log?: (message: string) => unknown, probe?: (file: string) => Promise<string>, fetch?: typeof fetch, registries?: string[], proxyEnv?: Record<string, string>, onProxyFallback?: () => any, latest?: () => Promise<any>, candidates?: string[], autoInstall?: boolean } = {}) {
   const pkg = runtimePackage();
   const root = path.join(dataDir, 'runtime');
   const log = options.log ?? (() => {});
@@ -60,9 +60,9 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
   const dispatcher = proxy ? new ProxyAgent(proxy) : undefined;
   let useProxy = Boolean(dispatcher);
   const downloadRequest = async (url, timeout) => {
-    const init = () => ({ signal: AbortSignal.timeout(timeout), ...(useProxy ? { dispatcher } : {}) });
+    const init = (): any => ({ signal: AbortSignal.timeout(timeout), ...(useProxy ? { dispatcher } : {}) });
     try { return await request(url, init()); }
-    catch (error) {
+    catch (error: any) {
       if (!useProxy) throw error;
       // 代理由系统设置而来，它坏掉不该导致装不上：退直连并把这个决定告诉上层，
       // 让 OpenCode 自己后面也别用这个代理。
@@ -84,7 +84,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
       const deadline = setTimeout(() => controller.abort(new Error('下载超过总时长上限')), 180000);
       let stall;
       try {
-        const response = await request(url, { signal: controller.signal, ...(useProxy ? { dispatcher } : {}) });
+        const response = await request(url, { signal: controller.signal, ...(useProxy ? { dispatcher } : {}) } as any);
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
         const total = Number(response.headers.get('content-length')) || 0;
         const host = new URL(url).hostname;
@@ -110,7 +110,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
         await pipeline(body, createWriteStream(file));
         report();
         return received;
-      } catch (error) {
+      } catch (error: any) {
         // 代理由系统设置而来，它坏掉不该导致装不上：退直连再试一次，并把这个决定告诉上层，
         // 让 OpenCode 自己后面也别用这个代理。停滞/超时属于源的问题，换直连没用，直接上抛。
         if (!useProxy || pass > 0 || controller.signal.aborted) throw error;
@@ -145,7 +145,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
         if (!validMetadata(metadata)) throw new Error('返回的安装信息不可信');
         if (registry !== registries[0]) log(`OpenCode 官方源不可用，已切换到 ${new URL(registry).hostname}`);
         return metadata;
-      } catch (error) { failures.push(`${new URL(registry).hostname}: ${error.message}`); }
+      } catch (error: any) { failures.push(`${new URL(registry).hostname}: ${error.message}`); }
     }
     throw new Error(`无法获取 OpenCode 版本信息，官方源和国内镜像均失败（${failures.join('；')}）`);
   });
@@ -173,7 +173,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
         if (tarball !== metadata.dist.tarball) log(`OpenCode 下载已切换到 ${new URL(tarball).origin}`);
         downloaded = true;
         break;
-      } catch (error) { failures.push(`${host}: ${error.message}`); }
+      } catch (error: any) { failures.push(`${host}: ${error.message}`); }
     }
     if (!downloaded) {
       await fs.unlink(archive).catch(() => {});
@@ -183,7 +183,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
     const member = `package/bin/${pkg.binary}`;
     const staging = await fs.mkdtemp(path.join(path.dirname(target), 'extract-'));
     try {
-      await extract({ file: archive, cwd: staging, strip: 2, filter: (name, entry) => name === member && entry.type === 'File' });
+      await extract({ file: archive, cwd: staging, strip: 2, filter: (name, entry) => name === member && (entry as any).type === 'File' });
       await replaceWithRetry(path.join(staging, pkg.binary), target);
     } finally { await fs.rm(staging, { recursive: true, force: true }); }
     await fs.chmod(target, 0o755);
@@ -219,7 +219,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
       try { await fs.copyFile(file, temp); await fs.chmod(temp, 0o755); await replaceWithRetry(temp, target); }
       finally { await fs.unlink(temp).catch(() => {}); }
       local.push({ file: target, version: found, source: file });
-    } catch (e) { rejected.push(`${file}: ${e.code || e.message}`); }
+    } catch (e: any) { rejected.push(`${file}: ${e.code || e.message}`); }
   }
   local.sort((a, b) => compareVersions(b.version, a.version));
   const best = local[0];
@@ -231,7 +231,7 @@ export async function findRuntime(dataDir, updateStatus, options = {}) {
   }
   let metadata;
   try { metadata = await readLatest(); }
-  catch (e) {
+  catch (e: any) {
     // 查不到官方版本不是致命问题：本机已有可用运行时就直接用。
     if (best) { log(`Could not check official OpenCode latest (${e.message}); using local ${best.version}: ${best.file}`); return best.file; }
     if (rejected.length) log(`Local OpenCode candidates were rejected (${rejected.join('; ')})`);
@@ -274,7 +274,7 @@ export async function startBackend(binary, dataDir, logStream, proxyEnv = {}) {
   // 先刷新一次模型目录再起常驻服务，否则第一次读到的会是内置的过期快照。
   await exec(binary, ['models', 'opencode', '--refresh', '--pure'], { cwd: path.join(root, 'project'), env, windowsHide: true, timeout: 45000, maxBuffer: 2 * 1024 * 1024 });
   const port = await new Promise((resolve, reject) => {
-    const s = net.createServer(); s.on('error', reject); s.listen(0, '127.0.0.1', () => { const n = s.address().port; s.close(() => resolve(n)); });
+    const s = net.createServer(); s.on('error', reject); s.listen(0, '127.0.0.1', () => { const n = (s.address() as any).port; s.close(() => resolve(n)); });
   });
   const child = spawn(binary, ['serve', '--pure', '--hostname', '127.0.0.1', '--port', String(port)], { cwd: path.join(root, 'project'), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.pipe(logStream, { end: false }); child.stderr.pipe(logStream, { end: false });
@@ -297,9 +297,9 @@ export async function startBackend(binary, dataDir, logStream, proxyEnv = {}) {
           if (health.version !== actualVersion) throw new Error('Unexpected OpenCode server version');
           return { backend, stop, child, version: health.version };
         }
-      } catch (e) { if (e.message === 'Unexpected OpenCode server version') throw e; }
+      } catch (e: any) { if (e.message === 'Unexpected OpenCode server version') throw e; }
       await new Promise(r => setTimeout(r, 500));
     }
     throw new Error('OpenCode startup timed out');
-  } catch (e) { await stop(); throw e; }
+  } catch (e: any) { await stop(); throw e; }
 }

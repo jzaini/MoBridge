@@ -8,6 +8,14 @@ import { OWNER } from '../../src/service/sync/sync.ts';
 
 const DOC = user => ({ providers: [user, ...(user ? [] : [])], activeProvider: user?.id ?? null });
 
+test('mergeProvider：移除不碰用户自建同 id 条目，也不扩散到其它来源', () => {
+  const user = { id: 'my-own-provider', apiKey: 'sk-user' };
+  const doc = { providers: [user, { id: 'mobridge', mobridgeOwner: OWNER }] };
+  assert.equal(mergeProvider(doc, null, { providerId: 'my-own-provider', owner: OWNER }), doc);
+  const merged = mergeProvider(doc, null, { providerId: 'mobridge', owner: OWNER });
+  assert.deepEqual(merged.providers, [user]);
+});
+
 test('mergeProvider：旧版写入的无 owner 同 id 条目（家族命名空间内）按迁移替换', () => {
   const doc = {
     providers: [
@@ -24,6 +32,13 @@ test('mergeProvider：旧版写入的无 owner 同 id 条目（家族命名空�
   assert.equal(ours.apiKey, 'sk-new', '旧条目被新形状替换');
   assert.equal(ours.mobridgeOwner, 'mobridge-sensenova-v1', '迁移后带上 owner 标记');
   assert.equal(merged.providers.find(p => p.id === 'deepseek').apiKey, 'sk-user', '用户条目原样保留');
+});
+
+test('mergeProvider：重同步保留仍存在的当前模型', () => {
+  const doc = { providers: [{ id: 'mobridge', model: 'b', models: [{ id: 'a' }, { id: 'b' }], mobridgeOwner: OWNER }] };
+  const incoming = { id: 'mobridge', model: 'a', models: [{ id: 'a' }, { id: 'b' }], mobridgeOwner: OWNER };
+  const merged = mergeProvider(doc, incoming, { providerId: 'mobridge', owner: OWNER });
+  assert.equal(merged.providers[0].model, 'b');
 });
 
 test('mergeProvider：用户自建同 id（非家族命名空间）冲突让位', () => {

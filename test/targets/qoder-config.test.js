@@ -102,6 +102,15 @@ test('mergeQoderProviders：日日新写入绝不能摘掉 OpenCode 写的 provi
   assert.ok(merged2.providers[providerKeyOf('sensenova')], 'OpenCode 重写后日日新条目还在');
 });
 
+test('mergeQoderProviders：重同步保留仍存在的当前模型', () => {
+  const providerKey = providerKeyOf('sensenova');
+  const first = qoderProvider([SN, SN2], 'https://token.sensenova.cn/v1', 'k', { source: 'sensenova', idOf: m => m.upstream });
+  first.model = SN2.upstream;
+  const document = { providers: { [providerKey]: first } };
+  const merged = mergeQoderProviders(document, qoderProvider([SN, SN2], 'https://token.sensenova.cn/v1', 'k', { source: 'sensenova', idOf: m => m.upstream }), { providerKey, owner: SOURCE_OWNERS.sensenova });
+  assert.equal(merged.providers[providerKey].model, SN2.upstream);
+});
+
 test('syncQoderProviders：写入后可移除；同内容不重复写；键冲突让位给用户', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mobridge-qoder-'));
   const file = path.join(dir, 'settings.json');

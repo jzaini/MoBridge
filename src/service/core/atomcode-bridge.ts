@@ -160,7 +160,7 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
       // 不可用（未安装/未登录/启动失败）或调用失败时回落 api-ai 网关薄代理。
       if (daemon) {
         try {
-          const reply = await daemon.complete(upstream, body.messages ?? [], body.tools ?? [], controller.signal);
+          const reply = await daemon.complete(upstream, (body.messages ?? []) as Record<string, unknown>[], (body.tools ?? []) as Record<string, unknown>[], controller.signal);
           if (reply) {
             const message: Record<string, unknown> = { role: 'assistant', content: reply.content };
             if (reply.reasoning) message.reasoning_content = reply.reasoning;

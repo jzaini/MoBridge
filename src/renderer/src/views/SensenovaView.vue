@@ -1,3 +1,204 @@
+<template>
+  <div class="plan" :class="{ 'rail-collapsed': railCollapsed }">
+    <!-- 左：步骤栏（放回左侧：上方横条占首屏黄金区） -->
+    <div class="plan-rail">
+      <StepRail v-model:active="active" :steps="rail" :collapsed="railCollapsed" @toggle="toggleRail">
+        <template #foot>
+          Key 只存本机；检测和写入都用你自己的额度。
+        </template>
+      </StepRail>
+    </div>
+
+    <div class="plan-main">
+      <!-- 页头只在第 1 步显示：第 2 步的标题并入卡片、按钮并入表格工具行。
+           「重新验证并检测」已并入 Key 输入行的状态化按钮（见下）——同一个动作
+           不该有两个入口分居两角，用户分不清「保存并验证」和它的区别。 -->
+      <header v-if="active === 'key'" class="stage-head">
+        <div class="stage-title">
+          <h2>填写并验证 API Key</h2>
+          <p class="stage-sub">用你的 API Key 直连日日新</p>
+        </div>
+      </header>
+
+      <!-- 第 1 步：Key + 验证 -->
+      <section v-if="active === 'key'" class="pane" aria-label="填写并验证 API Key">
+        <div class="pane-head">
+          <h3>API Key</h3>
+          <p>在日日新控制台创建 API Key，粘贴到这里即可。Key 只保存在本机，保存后会自动验证。</p>
+        </div>
+        <div class="pane-body">
+          <div class="field-row">
+            <NInput v-model:value="keyInput" :type="showKey ? 'text' : 'password'" size="small" clearable
+              placeholder="粘贴 platform.sensenova.cn 创建的 API Key" :disabled="busy" @keyup.enter="saveKey" />
+            <!-- 一个按钮两种形态：输入框有内容=保存新 Key 并验证；空=用已保存的 Key 重新验证。
+                 原先「保存并验证」+ 右上角「重新验证并检测」是同一动作的两个入口，用户分不清。 -->
+            <NButton size="small" type="primary" :disabled="busy || (!keyInput.trim() && !keyPresent)"
+              :title="keyInput.trim() ? '保存新 Key 并验证有效性，随后逐个检测模型可用性' : '用已保存的 Key 重新验证，并逐个检测模型可用性'"
+              @click="keyInput.trim() ? saveKey() : validate()">
+              {{ keyInput.trim() ? '保存并验证' : '重新验证' }}
+            </NButton>
+            <NButton size="small" :disabled="busy" @click="showKey = !showKey">{{ showKey ? '隐藏' : '显示' }}</NButton>
+            <NButton size="small" :disabled="busy || !keyPresent" @click="clearKey">清除</NButton>
+          </div>
+
+          <dl class="kv key-kv">
+            <div><dt>当前 Key</dt><dd :class="keyPresent ? 'ok' : 'na'">{{ keyPresent ? sn.keyMask : '未配置' }}</dd></div>
+            <div>
+              <dt>Key 验证</dt>
+              <dd :class="validated ? 'ok' : (validation?.ok === false ? 'error' : 'na')">
+                {{ validated ? '有效' : (validation?.ok === false ? '无效' : '未验证') }}
+              </dd>
+            </div>
+            <div><dt>接口地址</dt><dd class="mono">{{ sn.apiBase }}</dd></div>
+          </dl>
+
+          <!-- 验证结果就地展示：失败原因不藏到第 2 步。 -->
+          <p v-if="validation && validation.ok === false" class="inline-error">Key 验证失败：{{ validation.error || '未知原因' }}</p>
+          <p v-else-if="validated && availableCount" class="inline-ok">
+            Key 有效，{{ availableCount }} / {{ chatModels.length }} 个模型可用，已进入下一步。
+          </p>
+
+          <div class="field-row">
+            <NButton size="tiny" text class="link-btn" @click="openDoc(sn.keysUrl as string)">打开日日新控制台 ↗</NButton>
+            <NButton size="tiny" text class="link-btn" @click="openDoc(sn.docsUrl as string)">官方文档 ↗</NButton>
+            <NButton size="tiny" text class="link-btn" @click="showBase = !showBase">
+              {{ showBase ? '收起接口地址' : '改接口地址' }}
+            </NButton>
+          </div>
+          <div v-if="showBase" class="field-row">
+            <NInput v-model:value="baseInput" size="small" placeholder="https://token.sensenova.cn/v1" :disabled="busy" />
+            <NButton size="small" :disabled="busy" @click="saveBase">保存</NButton>
+            <NButton size="small" :disabled="busy || !sn.apiBaseCustom" @click="resetBase">恢复默认</NButton>
+            <span class="field-hint">需要走自己的代理时才改这里。</span>
+          </div>
+
+          <h4 class="sec-title">怎么拿到 Key</h4>
+          <ol class="review-list guide">
+            <li>点上方的「打开日日新控制台」，用你的账号登录。</li>
+            <li>在控制台里新建一个 API Key，复制出来。</li>
+            <li>粘贴到本页输入框，点「保存并验证」——保存后会自动验证 Key 并逐个检测模型，有效就进第 2 步挑模型。</li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- 第 2 步：检测结果 + 挑选 -->
+      <section v-else class="pane table-pane" aria-label="检测并挑选模型">
+        <div class="pane-head with-stats">
+          <div>
+            <h3>检测并挑选模型</h3>
+            <p>用你的 API Key 直连 <span class="desc-tag">日日新</span>，写入 <span class="desc-tag">{{ targetName }}</span>。<br>「可用」= 实测通过。</p>
+          </div>
+          <div class="stat-strip" role="group" aria-label="模型统计">
+            <!-- 只放清单事实（模型/可用）；勾选是交互状态，统一在下方工具栏右侧显示，
+                 表头再放一个「已勾选」就跟工具栏的「已勾选 N 个」重复了（用户已指出的重复提示）。 -->
+            <div class="stat"><span class="stat-v">{{ models.length }}</span><span class="stat-k">模型</span></div>
+            <div class="stat"><span class="stat-v" :class="availableCount ? 'ok' : 'na'">{{ availableCount }}</span><span class="stat-k">可用</span></div>
+          </div>
+        </div>
+        <TableToolbar :checked="snAllChecked" :indeterminate="snAllIndeterminate"
+          :check-all-disabled="busy || !chatModels.length"
+          :usable-count="checkable.length" :usable-disabled="busy || !checkable.length"
+          :image-usable-count="snImageUsable.length"
+          :cancel-disabled="busy || !selection.length"
+          v-model:only-usable="showUsable"
+          :selected-count="selection.length"
+          @check-all="onSnCheckAll" @select-usable="bulk('available')" @select-image="bulk('image')" @select-none="bulk('none')">
+          <template #actions>
+            <NButton size="tiny" :disabled="!keyPresent || busy" title="重新验证 Key 并逐个测试模型" @click="validate">刷新 SN 目录</NButton>
+            <NButton size="tiny" :disabled="!keyPresent || busy" title="逐个测试模型可用性" @click="probe()">检测 SN 全部</NButton>
+            <NButton size="tiny" :disabled="!keyPresent || busy || !selection.length" title="只检测勾选的模型" @click="probeSelected">检测 SN 选中</NButton>
+          </template>
+        </TableToolbar>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="日日新模型清单">
+          <ModelTable :models="snRows" source-prefix="SN · " aria-label="日日新模型清单"
+            :model-results="{}" :available-models="[]" :excluded-models="[]" :probe="{}" :activity="[]"
+            :busy="opBusy" :empty-text="models.length ? '没有符合当前筛选的模型' : '验证 Key 后会自动读取模型清单。'"
+            :status-map="snStatusMap" :checked-ids="selection" :latency-text="snLatency"
+            :disabled-ids="[]"
+            :checking-ids="retesting ? [retesting] : []"
+            @select="onSnSelect" @probe-one="onSnRetest" @detail="onSnDetail" />
+        </div>
+        <p class="legend">「识图」= 可以发图片；「生图」= 图像生成，不参与检测，标「不适用」；「—」= 官方未公开。勾选 = 要写入。</p>
+      </section>
+
+      <footer class="page-foot">
+        <span>Key 只存本机 · 耗时为完整请求用时</span>
+      </footer>
+    </div>
+
+    <div class="plan-aside">
+      <ConfigCard route="sensenova" :rows="infoRows" :inspection="inspection" />
+
+      <TargetCard :target="state.target || 'workbuddy'" :path="targetPath"
+        :summary="summary" :inspection="inspection" :busy="busy"
+        @switch="switchTarget" @recheck="recheck">
+        <template #extra>
+          <dl class="kv aside-kv">
+            <div><dt>API Key</dt><dd :class="keyPresent ? 'ok' : 'na'">{{ keyPresent ? sn.keyMask : '未配置' }}</dd></div>
+            <div><dt>可用模型</dt><dd :class="availableCount ? 'ok' : 'na'">{{ availableCount }} / {{ chatModels.length }}</dd></div>
+          </dl>
+        </template>
+      </TargetCard>
+
+      <WriteCard v-if="active === 'select' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
+        :write-disabled="busy || !canWrite" :write-reason="writeReason"
+        :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
+        :guide="state.target === 'trae' ? { address: (sn.apiBase || '') + '/chat/completions', keyAction: 'copy-sensenova-key', models: selection } : null"
+        :meta="Object.fromEntries((sn.models || []).map((m: any) => [m.upstream, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
+        @write="writeConfirm = true" @remove="removeConfirm = true" />
+    </div>
+
+    <ConfirmModal :show="writeConfirm" title="确认写入配置" ok-text="确认写入" @close="writeConfirm = false" @ok="doWrite">
+      <section class="confirm-sec">
+        <h4>写入内容</h4>
+        <dl class="confirm-grid">
+          <dt>写入目标</dt><dd>{{ targetName }}</dd>
+          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
+          <dt>将写入模型</dt><dd>{{ selection.length }} 个（已勾选）</dd>
+          <dt>写入方式</dt><dd>只替换墨桥写入的条目</dd>
+        </dl>
+        <p v-if="!selection.length" class="confirm-note">没有勾选任何模型；确认后会清空墨桥在 {{ targetName }} 的条目。</p>
+      </section>
+    </ConfirmModal>
+
+    <ConfirmModal :show="removeConfirm" title="确认移除配置" ok-text="确认移除" danger
+      @close="removeConfirm = false" @ok="doRemove">
+      <section class="confirm-sec">
+        <h4>移除内容</h4>
+        <dl class="confirm-grid">
+          <dt>写入目标</dt><dd>{{ targetName }}</dd>
+          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
+          <dt>将移除条目</dt><dd>只移除墨桥写入的条目，你的配置不受影响</dd>
+        </dl>
+      </section>
+    </ConfirmModal>
+
+    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
+      <div v-if="detail" class="sn-detail" role="dialog" aria-modal="true" aria-label="模型详情">
+        <header class="sn-detail-head">
+          <div>
+            <h3>{{ detail.name }}</h3>
+            <p class="mono">{{ detail.upstream }}</p>
+          </div>
+          <NButton size="tiny" quaternary circle class="sn-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
+        </header>
+        <dl class="sn-detail-grid">
+          <dt>能力</dt><dd>{{ detail.caps.join('、') || '—' }}</dd>
+          <dt>上下文</dt><dd>{{ detail.context ? contextText(detail.context) + '（' + detail.context + ' tokens）' : '—' }}</dd>
+          <dt>图像能力</dt><dd>{{ imgCell(detail).label }}</dd>
+          <dt>写入客户端名</dt><dd class="mono">{{ detail.id }}</dd>
+          <dt>检测状态</dt><dd>{{ statusOf(detail).label }}<template v-if="resultOf(detail)?.latencyMs != null"> · {{ resultOf(detail)?.latencyMs }} ms</template></dd>
+          <dt>说明</dt><dd>{{ detail.note }}</dd>
+          <template v-if="resultOf(detail)?.error">
+            <dt>失败原因</dt><dd class="sn-detail-error">{{ resultOf(detail)?.error }}</dd>
+          </template>
+        </dl>
+        <p class="sn-detail-foot">发给上游的模型名是 <code>{{ detail.upstream }}</code>；写入客户端后展示为 <code>{{ detail.id }}</code>。</p>
+      </div>
+    </NModal>
+  </div>
+</template>
+
 <script setup lang="ts">
 // 日日新接入：Key 管理与真实可用性检测 + 勾选写入。
 // 与 OpenCode 那页的关键区别是这条链路「没有本机转发口」——写进客户端的就是上游地址，
@@ -137,8 +338,11 @@ async function toggle(model: SnModel, next: boolean) {
   if (opBusy.value) return
   const ids = new Set(selection.value)
   if (next) ids.add(model.upstream); else ids.delete(model.upstream)
-  const envelope = await callAction('sn-selection', Array.from(ids), 20000, { keepNote: true })
-  if (!envelope.ok) snFailure(envelope.error, { fallback: '勾选更新失败' })
+  pushBusy('sn-selection')
+  try {
+    const envelope = await callAction('sn-selection', Array.from(ids), 20000, { keepNote: true })
+    if (!envelope.ok) snFailure(envelope.error, { fallback: '勾选更新失败' })
+  } finally { pushBusy(null) }
 }
 // 只看可用开关：过滤表格行（勾选记录不受影响，关掉开关全部回来）。
 const showUsable = ref(false)
@@ -169,8 +373,11 @@ async function onSnCheckAll(next: boolean) {
   const ids = new Set(selection.value)
   if (next) snCheckableVisible.value.forEach(id => ids.add(id))
   else snCheckableVisible.value.forEach(id => ids.delete(id))
-  const envelope = await callAction('sn-selection', Array.from(ids), 20000, { keepNote: true })
-  if (!envelope.ok) snFailure(envelope.error, { fallback: '勾选更新失败' })
+  pushBusy('sn-selection')
+  try {
+    const envelope = await callAction('sn-selection', Array.from(ids), 20000, { keepNote: true })
+    if (!envelope.ok) snFailure(envelope.error, { fallback: '勾选更新失败' })
+  } finally { pushBusy(null) }
 }
 
 // 单模型重测：与「检测选中」同一探测链路，只发这一条的请求（省额度）。
@@ -180,7 +387,8 @@ async function retest(model: SnModel) {
   retesting.value = model.upstream
   pushBusy('sn-probe')
   try {
-    await callAction('sn-probe', [model.upstream], 60000)
+    const envelope = await callAction('sn-probe', [model.upstream], 60000)
+    if (!envelope.ok) throw new Error(envelope.error || '重测失败')
     const r = probeResults.value[model.upstream]
     snNote(r?.ok
       ? `${model.id} 重测通过（${r.latencyMs != null ? (r.latencyMs < 1000 ? r.latencyMs + ' ms' : (r.latencyMs / 1000).toFixed(1) + ' 秒') : '耗时未知'}）。`
@@ -382,207 +590,6 @@ onMounted(() => {
   }
 })
 </script>
-
-<template>
-  <div class="plan" :class="{ 'rail-collapsed': railCollapsed }">
-    <!-- 左：步骤栏（放回左侧：上方横条占首屏黄金区） -->
-    <div class="plan-rail">
-      <StepRail v-model:active="active" :steps="rail" :collapsed="railCollapsed" @toggle="toggleRail">
-        <template #foot>
-          Key 只存本机；检测和写入都用你自己的额度。
-        </template>
-      </StepRail>
-    </div>
-
-    <div class="plan-main">
-      <!-- 页头只在第 1 步显示：第 2 步的标题并入卡片、按钮并入表格工具行。
-           「重新验证并检测」已并入 Key 输入行的状态化按钮（见下）——同一个动作
-           不该有两个入口分居两角，用户分不清「保存并验证」和它的区别。 -->
-      <header v-if="active === 'key'" class="stage-head">
-        <div class="stage-title">
-          <h2>填写并验证 API Key</h2>
-          <p class="stage-sub">用你的 API Key 直连日日新</p>
-        </div>
-      </header>
-
-      <!-- 第 1 步：Key + 验证 -->
-      <section v-if="active === 'key'" class="pane" aria-label="填写并验证 API Key">
-        <div class="pane-head">
-          <h3>API Key</h3>
-          <p>在日日新控制台创建 API Key，粘贴到这里即可。Key 只保存在本机，保存后会自动验证。</p>
-        </div>
-        <div class="pane-body">
-          <div class="field-row">
-            <NInput v-model:value="keyInput" :type="showKey ? 'text' : 'password'" size="small" clearable
-              placeholder="粘贴 platform.sensenova.cn 创建的 API Key" :disabled="busy" @keyup.enter="saveKey" />
-            <!-- 一个按钮两种形态：输入框有内容=保存新 Key 并验证；空=用已保存的 Key 重新验证。
-                 原先「保存并验证」+ 右上角「重新验证并检测」是同一动作的两个入口，用户分不清。 -->
-            <NButton size="small" type="primary" :disabled="busy || (!keyInput.trim() && !keyPresent)"
-              :title="keyInput.trim() ? '保存新 Key 并验证有效性，随后逐个检测模型可用性' : '用已保存的 Key 重新验证，并逐个检测模型可用性'"
-              @click="keyInput.trim() ? saveKey() : validate()">
-              {{ keyInput.trim() ? '保存并验证' : '重新验证' }}
-            </NButton>
-            <NButton size="small" :disabled="busy" @click="showKey = !showKey">{{ showKey ? '隐藏' : '显示' }}</NButton>
-            <NButton size="small" :disabled="busy || !keyPresent" @click="clearKey">清除</NButton>
-          </div>
-
-          <dl class="kv key-kv">
-            <div><dt>当前 Key</dt><dd :class="keyPresent ? 'ok' : 'na'">{{ keyPresent ? sn.keyMask : '未配置' }}</dd></div>
-            <div>
-              <dt>Key 验证</dt>
-              <dd :class="validated ? 'ok' : (validation?.ok === false ? 'error' : 'na')">
-                {{ validated ? '有效' : (validation?.ok === false ? '无效' : '未验证') }}
-              </dd>
-            </div>
-            <div><dt>接口地址</dt><dd class="mono">{{ sn.apiBase }}</dd></div>
-          </dl>
-
-          <!-- 验证结果就地展示：失败原因不藏到第 2 步。 -->
-          <p v-if="validation && validation.ok === false" class="inline-error">Key 验证失败：{{ validation.error || '未知原因' }}</p>
-          <p v-else-if="validated && availableCount" class="inline-ok">
-            Key 有效，{{ availableCount }} / {{ chatModels.length }} 个模型可用，已进入下一步。
-          </p>
-
-          <div class="field-row">
-            <NButton size="tiny" text class="link-btn" @click="openDoc(sn.keysUrl as string)">打开日日新控制台 ↗</NButton>
-            <NButton size="tiny" text class="link-btn" @click="openDoc(sn.docsUrl as string)">官方文档 ↗</NButton>
-            <NButton size="tiny" text class="link-btn" @click="showBase = !showBase">
-              {{ showBase ? '收起接口地址' : '改接口地址' }}
-            </NButton>
-          </div>
-          <div v-if="showBase" class="field-row">
-            <NInput v-model:value="baseInput" size="small" placeholder="https://token.sensenova.cn/v1" :disabled="busy" />
-            <NButton size="small" :disabled="busy" @click="saveBase">保存</NButton>
-            <NButton size="small" :disabled="busy || !sn.apiBaseCustom" @click="resetBase">恢复默认</NButton>
-            <span class="field-hint">需要走自己的代理时才改这里。</span>
-          </div>
-
-          <h4 class="sec-title">怎么拿到 Key</h4>
-          <ol class="review-list guide">
-            <li>点上方的「打开日日新控制台」，用你的账号登录。</li>
-            <li>在控制台里新建一个 API Key，复制出来。</li>
-            <li>粘贴到本页输入框，点「保存并验证」——保存后会自动验证 Key 并逐个检测模型，有效就进第 2 步挑模型。</li>
-          </ol>
-        </div>
-      </section>
-
-      <!-- 第 2 步：检测结果 + 挑选 -->
-      <section v-else class="pane table-pane" aria-label="检测并挑选模型">
-        <div class="pane-head with-stats">
-          <div>
-            <h3>检测并挑选模型</h3>
-            <p>用你的 API Key 直连 <span class="desc-tag">日日新</span>，写入 <span class="desc-tag">{{ targetName }}</span>。<br>「可用」= 实测通过。</p>
-          </div>
-          <div class="stat-strip" role="group" aria-label="模型统计">
-            <!-- 只放清单事实（模型/可用）；勾选是交互状态，统一在下方工具栏右侧显示，
-                 表头再放一个「已勾选」就跟工具栏的「已勾选 N 个」重复了（用户已指出的重复提示）。 -->
-            <div class="stat"><span class="stat-v">{{ models.length }}</span><span class="stat-k">模型</span></div>
-            <div class="stat"><span class="stat-v" :class="availableCount ? 'ok' : 'na'">{{ availableCount }}</span><span class="stat-k">可用</span></div>
-          </div>
-        </div>
-        <TableToolbar :checked="snAllChecked" :indeterminate="snAllIndeterminate"
-          :check-all-disabled="busy || !chatModels.length"
-          :usable-count="checkable.length" :usable-disabled="busy || !checkable.length"
-          :image-usable-count="snImageUsable.length"
-          :cancel-disabled="busy || !selection.length"
-          v-model:only-usable="showUsable"
-          :selected-count="selection.length"
-          @check-all="onSnCheckAll" @select-usable="bulk('available')" @select-image="bulk('image')" @select-none="bulk('none')">
-          <template #actions>
-            <NButton size="tiny" :disabled="!keyPresent || busy" title="重新验证 Key 并逐个测试模型" @click="validate">刷新 SN 目录</NButton>
-            <NButton size="tiny" :disabled="!keyPresent || busy" title="逐个测试模型可用性" @click="probe()">检测 SN 全部</NButton>
-            <NButton size="tiny" :disabled="!keyPresent || busy || !selection.length" title="只检测勾选的模型" @click="probeSelected">检测 SN 选中</NButton>
-          </template>
-        </TableToolbar>
-        <div class="table-scroll" tabindex="0" role="region" aria-label="日日新模型清单">
-          <ModelTable :models="snRows" source-prefix="SN · " aria-label="日日新模型清单"
-            :model-results="{}" :available-models="[]" :excluded-models="[]" :probe="{}" :activity="[]"
-            :busy="opBusy" :empty-text="models.length ? '没有符合当前筛选的模型' : '验证 Key 后会自动读取模型清单。'"
-            :status-map="snStatusMap" :checked-ids="selection" :latency-text="snLatency"
-            :disabled-ids="[]"
-            :checking-ids="retesting ? [retesting] : []"
-            @select="onSnSelect" @probe-one="onSnRetest" @detail="onSnDetail" />
-        </div>
-        <p class="legend">「识图」= 可以发图片；「生图」= 图像生成，不参与检测，标「不适用」；「—」= 官方未公开。勾选 = 要写入。</p>
-      </section>
-
-      <footer class="page-foot">
-        <span>Key 只存本机 · 耗时为完整请求用时</span>
-      </footer>
-    </div>
-
-    <div class="plan-aside">
-      <ConfigCard route="sensenova" :rows="infoRows" :inspection="inspection" />
-
-      <TargetCard :target="state.target || 'workbuddy'" :path="targetPath"
-        :summary="summary" :inspection="inspection" :busy="busy"
-        @switch="switchTarget" @recheck="recheck">
-        <template #extra>
-          <dl class="kv aside-kv">
-            <div><dt>API Key</dt><dd :class="keyPresent ? 'ok' : 'na'">{{ keyPresent ? sn.keyMask : '未配置' }}</dd></div>
-            <div><dt>可用模型</dt><dd :class="availableCount ? 'ok' : 'na'">{{ availableCount }} / {{ chatModels.length }}</dd></div>
-          </dl>
-        </template>
-      </TargetCard>
-
-      <WriteCard v-if="active === 'select' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
-        :write-disabled="busy || !canWrite" :write-reason="writeReason"
-        :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (sn.apiBase || '') + '/chat/completions', keyAction: 'copy-sensenova-key', models: selection } : null"
-        :meta="Object.fromEntries((sn.models || []).map((m: any) => [m.upstream, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
-        @write="writeConfirm = true" @remove="removeConfirm = true" />
-    </div>
-
-    <ConfirmModal :show="writeConfirm" title="确认写入配置" ok-text="确认写入" @close="writeConfirm = false" @ok="doWrite">
-      <section class="confirm-sec">
-        <h4>写入内容</h4>
-        <dl class="confirm-grid">
-          <dt>写入目标</dt><dd>{{ targetName }}</dd>
-          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
-          <dt>将写入模型</dt><dd>{{ selection.length }} 个（已勾选）</dd>
-          <dt>写入方式</dt><dd>只替换墨桥写入的条目</dd>
-        </dl>
-        <p v-if="!selection.length" class="confirm-note">没有勾选任何模型；确认后会清空墨桥在 {{ targetName }} 的条目。</p>
-      </section>
-    </ConfirmModal>
-
-    <ConfirmModal :show="removeConfirm" title="确认移除配置" ok-text="确认移除" danger
-      @close="removeConfirm = false" @ok="doRemove">
-      <section class="confirm-sec">
-        <h4>移除内容</h4>
-        <dl class="confirm-grid">
-          <dt>写入目标</dt><dd>{{ targetName }}</dd>
-          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
-          <dt>将移除条目</dt><dd>只移除墨桥写入的条目，你的配置不受影响</dd>
-        </dl>
-      </section>
-    </ConfirmModal>
-
-    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
-      <div v-if="detail" class="sn-detail" role="dialog" aria-modal="true" aria-label="模型详情">
-        <header class="sn-detail-head">
-          <div>
-            <h3>{{ detail.name }}</h3>
-            <p class="mono">{{ detail.upstream }}</p>
-          </div>
-          <NButton size="tiny" quaternary circle class="sn-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
-        </header>
-        <dl class="sn-detail-grid">
-          <dt>能力</dt><dd>{{ detail.caps.join('、') || '—' }}</dd>
-          <dt>上下文</dt><dd>{{ detail.context ? contextText(detail.context) + '（' + detail.context + ' tokens）' : '—' }}</dd>
-          <dt>图像能力</dt><dd>{{ imgCell(detail).label }}</dd>
-          <dt>写入客户端名</dt><dd class="mono">{{ detail.id }}</dd>
-          <dt>检测状态</dt><dd>{{ statusOf(detail).label }}<template v-if="resultOf(detail)?.latencyMs != null"> · {{ resultOf(detail)?.latencyMs }} ms</template></dd>
-          <dt>说明</dt><dd>{{ detail.note }}</dd>
-          <template v-if="resultOf(detail)?.error">
-            <dt>失败原因</dt><dd class="sn-detail-error">{{ resultOf(detail)?.error }}</dd>
-          </template>
-        </dl>
-        <p class="sn-detail-foot">发给上游的模型名是 <code>{{ detail.upstream }}</code>；写入客户端后展示为 <code>{{ detail.id }}</code>。</p>
-      </div>
-    </NModal>
-  </div>
-</template>
 
 <style scoped>
 .sn-state { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }

@@ -1,3 +1,196 @@
+<template>
+  <div class="plan" :class="{ 'rail-collapsed': railCollapsed }">
+    <!-- 左：步骤栏（放回左侧：上方横条占首屏黄金区） -->
+    <div class="plan-rail">
+      <StepRail v-model:active="active" :steps="rail" :collapsed="railCollapsed" @toggle="toggleRail">
+        <template #foot>
+          凭据只留在本机，客户端里只有转发口地址。
+        </template>
+      </StepRail>
+    </div>
+
+    <div class="plan-main">
+      <!-- 页头只在第 1 步显示：第 2 步的标题并入卡片、按钮并入表格工具行。 -->
+      <header v-if="active === 'install'" class="stage-head">
+        <div class="stage-title">
+          <h2>安装与登录 AtomCode</h2>
+          <p class="stage-sub">把 AtomCode 的免费模型接进 {{ targetName }}</p>
+        </div>
+        <div class="stage-actions">
+          <NButton size="small" :disabled="busy" title="重新检测本机是否已安装 AtomCode" @click="detect">重新检测</NButton>
+          <NButton size="small" type="primary" :disabled="busy || installed" @click="install">一键安装</NButton>
+          <NButton size="small" :disabled="busy || !installed" :title="loggedIn ? '已有登录凭据，重新登录会覆盖现有授权' : '弹出终端窗口执行 atomcode login，在窗口里完成登录授权'" @click="login">登录 AtomCode</NButton>
+        </div>
+      </header>
+
+      <!-- 第 1 步：安装与登录 -->
+      <section v-if="active === 'install'" class="pane" aria-label="安装与登录">
+        <div class="pane-head">
+          <h3>本机客户端</h3>
+          <p>先安装 AtomCode 并登录。点「登录」会弹出终端完成授权，完成后自动刷新目录；终端没弹出就在 PowerShell 里手动执行 <code>atomcode login</code>。</p>
+        </div>
+        <div class="pane-body">
+          <div class="field-row">
+            <span class="chip" :class="installed ? 'ok' : 'na'">{{ installed ? '已安装 · ' + (ac.version || '版本未知') : '未检测到 AtomCode' }}</span>
+            <span class="chip" :class="loggedIn ? 'ok' : 'na'">{{ loggedIn ? '已登录 · ' + (ac.account?.username || '—') : '未登录' }}</span>
+          <NButton size="tiny" text class="link-btn" @click="openDoc(ac.siteUrl)">AtomCode 官网 ↗</NButton>
+          <NButton size="tiny" text class="link-btn" @click="openDoc(ac.docsUrl)">官方文档 ↗</NButton>
+          </div>
+
+          <dl class="kv gateway-kv">
+            <div><dt>套餐</dt><dd :class="plan ? 'ok' : 'na'">{{ plan ? (plan.planName + (plan.remainingDays != null ? ' · 剩 ' + plan.remainingDays + ' 天' : '')) : '—' }}</dd></div>
+            <div><dt>目录来源</dt><dd :class="catalogSource === 'live' ? 'ok' : 'na'">{{ catalogSource === 'live' ? 'AtomCode 实时' : catalogSource === 'offline' ? '离线快照' : '—' }}</dd></div>
+            <div><dt>转发口</dt><dd class="mono" :class="ac.bridgeRunning ? 'ok' : 'na'">{{ ac.bridgeRunning ? ac.endpoint : '未启动' }}</dd></div>
+            <div v-if="ac.binary"><dt>二进制</dt><dd class="mono">{{ ac.binary }}</dd></div>
+          </dl>
+
+          <p class="install-cmd">安装命令：<code>{{ ac.install?.command }}</code></p>
+          <p v-if="ac.catalogError && catalogSource !== 'live'" class="inline-warn">实时目录不可用：{{ ac.catalogError }}</p>
+
+          <h4 class="sec-title">上游网关</h4>
+          <div class="field-row">
+            <NButton size="tiny" text class="link-btn" @click="showGateway = !showGateway">
+              {{ showGateway ? '收起' : '当前 ' + (ac.gateway || '官方默认') + '，点此修改' }}
+            </NButton>
+          </div>
+          <div v-if="showGateway" class="field-row">
+            <NInput v-model:value="gatewayInput" size="small" placeholder="https://api-ai.gitcode.com" :disabled="busy" />
+            <NButton size="small" :disabled="busy" @click="saveGateway">保存</NButton>
+            <NButton size="small" :disabled="busy || !ac.gatewayCustom" @click="resetGateway">恢复默认</NButton>
+            <span class="field-hint">需要走自己的代理时才改这里。</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 第 2 步：选择模型 -->
+      <section v-else class="pane table-pane" aria-label="选择模型">
+        <div class="pane-head with-stats">
+          <div>
+            <h3>检测并挑选模型</h3>
+            <p>把 <span class="desc-tag">AtomCode</span> 的免费模型接进 <span class="desc-tag">{{ targetName }}</span>。<br>「可用」= 实测通过。</p>
+          </div>
+          <div class="stat-strip" role="group" aria-label="模型统计">
+            <div class="stat"><span class="stat-v">{{ models.length }}</span><span class="stat-k">模型</span></div>
+            <div class="stat"><span class="stat-v" :class="usableModels.length ? 'ok' : 'na'">{{ usableModels.length }}</span><span class="stat-k">可用</span></div>
+          </div>
+        </div>
+        <TableToolbar :checked="acAllChecked" :indeterminate="acAllIndeterminate"
+          :check-all-disabled="busy || !acCheckableVisible.length"
+          :usable-count="usableModels.length" :usable-disabled="busy || !usableModels.length"
+          :image-usable-count="acImageUsable.length"
+          :cancel-disabled="busy || !selection.length"
+          v-model:only-usable="showUsable"
+          :selected-count="selection.length"
+          @check-all="onAcCheckAll" @select-usable="bulk('available')" @select-image="bulk('image')" @select-none="bulk('none')">
+          <template #actions>
+            <NButton size="tiny" :disabled="busy || !installed" title="重新读取免费模型" @click="refreshCatalog">刷新 AC 目录</NButton>
+            <NButton size="tiny" :disabled="busy || !models.length" title="逐个测试模型可用性" @click="probeAll">检测 AC 全部</NButton>
+            <NButton size="tiny" :disabled="busy || !selection.length" title="只检测勾选的模型" @click="probeSelected">检测 AC 选中</NButton>
+          </template>
+        </TableToolbar>
+        <!-- daemon 挂了会降级网关探测：结论口径一致，但要告诉用户原因与出路。
+             不自动重登——atomcode login 必须弹终端走浏览器 OAuth，静默重试只会再弹一个黑窗。 -->
+        <p v-if="loggedIn && ac.probeVia === 'gateway'" class="probe-note">
+          本机 daemon 未就绪，已改走网关检测。持续出现时点
+          <NButton size="tiny" text type="primary" @click="login">重新登录</NButton>
+          恢复。
+        </p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="AtomCode 模型清单">
+          <ModelTable :models="acRows" source-prefix="AC · " aria-label="AtomCode 模型清单"
+            :model-results="{}" :available-models="[]" :excluded-models="[]" :probe="{}" :activity="[]"
+            :busy="busy" :empty-text="installed ? '登录后会自动读取模型清单。' : '先安装 AtomCode，再登录。'"
+            :status-map="acStatusMap" :checked-ids="selection" :disabled-ids="rejectedIds"
+            :checking-ids="retesting ? [retesting] : []"
+            @select="onAcSelect" @probe-one="onAcRetest" @detail="onAcDetail" />
+        </div>
+        <p v-if="rejectedModels.length" class="probe-note">
+          {{ rejectedModels.map((m: AcModel) => m.id).join('、') }} 被上游拒绝（{{ rejectedDetail }}），已禁止勾选。
+        </p>
+        <p class="legend">勾选 = 要写入。</p>
+      </section>
+
+      <footer class="page-foot">
+        <span>凭据只留在本机服务 · {{ ac.bridgeRunning ? '转发口 ' + ac.endpoint : '转发口未启动' }}</span>
+      </footer>
+    </div>
+
+    <div class="plan-aside">
+      <ConfigCard route="atomcode" :rows="infoRows" :inspection="inspection" />
+
+      <TargetCard :target="state.target || 'workbuddy'" :path="targetPath"
+        :summary="summary" :inspection="inspection" :busy="busy"
+        @switch="switchTarget" @recheck="recheck">
+        <template #extra>
+          <dl class="kv aside-kv">
+            <div><dt>登录态</dt><dd :class="loggedIn ? 'ok' : 'na'">{{ loggedIn ? (ac.account?.username || '已登录') : '未登录' }}</dd></div>
+            <div><dt>转发口</dt><dd class="mono" :class="ac.bridgeRunning ? 'ok' : 'na'">{{ ac.bridgeRunning ? '运行中' : '未启动' }}</dd></div>
+          </dl>
+        </template>
+      </TargetCard>
+
+      <WriteCard v-if="active === 'models' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
+        :write-disabled="busy || !canWrite" :write-reason="writeReason"
+        :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
+        :guide="state.target === 'trae' ? { address: (ac.endpoint || '') + '/v1/chat/completions', keyAction: 'copy-atomcode-key', models: selection } : null"
+        :meta="Object.fromEntries(models.map((m: AcModel) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
+        @write="writeConfirm = true" @remove="removeConfirm = true" />
+    </div>
+
+    <ConfirmModal :show="writeConfirm" title="确认写入配置" ok-text="确认写入" @close="writeConfirm = false" @ok="doWrite">
+      <section class="confirm-sec">
+        <h4>写入内容</h4>
+        <dl class="confirm-grid">
+          <dt>写入目标</dt><dd>{{ targetName }}</dd>
+          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
+          <dt>将写入模型</dt><dd>{{ selection.length }} 个（已勾选）</dd>
+          <dt>接入地址</dt><dd class="mono">{{ ac.endpoint }}</dd>
+          <dt>写入方式</dt><dd>只替换墨桥写入的条目</dd>
+        </dl>
+      </section>
+    </ConfirmModal>
+
+    <ConfirmModal :show="reloginConfirm" title="重新登录 AtomCode" ok-text="重新登录"
+      @close="reloginConfirm = false" @ok="doLogin">
+      <section class="confirm-sec">
+        <h4>已有登录凭据</h4>
+        <p>本机已登录{{ ac.account?.username ? '（' + ac.account.username + '）' : '' }}，重新登录会弹出终端窗口并覆盖现有授权。只想刷新目录的话，请用「刷新目录」。</p>
+        <p>浏览器授权完成后<b>请保持终端窗口打开</b>——墨桥靠它把新凭据写进配置；中途关掉窗口，墨桥会一直等到超时。</p>
+      </section>
+    </ConfirmModal>
+
+    <ConfirmModal :show="removeConfirm" title="确认移除配置" ok-text="确认移除" danger
+      @close="removeConfirm = false" @ok="doRemove">
+      <section class="confirm-sec">
+        <h4>移除内容</h4>
+        <dl class="confirm-grid">
+          <dt>写入目标</dt><dd>{{ targetName }}</dd>
+          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
+          <dt>将移除条目</dt><dd>只移除墨桥写入的条目，你的配置不受影响</dd>
+        </dl>
+      </section>
+    </ConfirmModal>
+
+    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
+      <div v-if="detail" class="ac-detail" role="dialog" aria-modal="true" aria-label="模型详情">
+        <header class="ac-detail-head">
+          <div>
+            <h3>{{ detail.id }}</h3>
+            <p class="mono">{{ detail.upstream }}</p>
+          </div>
+          <NButton size="tiny" quaternary circle class="ac-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
+        </header>
+        <dl class="ac-detail-grid">
+          <dt>上下文</dt><dd>{{ detail.context ? contextText(detail.context) + '（' + detail.context + ' tokens）' : '—' }}</dd>
+          <dt>推理档位</dt><dd>{{ detail.levels.join('、') || '—' }}</dd>
+          <dt>支持图像</dt><dd>{{ detail.images ? '是' : '否' }}</dd>
+          <dt>目录来源</dt><dd>{{ catalogSource === 'live' ? 'AtomCode 实时目录' : 'config.toml 离线快照' }}</dd>
+        </dl>
+        <p class="ac-detail-foot">客户端用 <code>{{ detail.id }}</code> 称呼它；转发口发出的模型名是 <code>{{ detail.upstream }}</code>。</p>
+      </div>
+    </NModal>
+  </div>
+</template>
+
 <script setup lang="ts">
 // AtomCode 接入：安装 → 登录 → 免费模型目录 → 勾选写入。
 // 面向用户一律叫「免费模型」；CodingPlan 是 AtomGit 给这套免费额度起的套餐名，
@@ -22,6 +215,7 @@ import ConfirmModal from '../components/ConfirmModal.vue'
 import { targetLabel, targetPathOf, writeLabelOf, inspectionOf, sourceSliceOf } from '../utils/target'
 import { clientName } from '../utils/naming'
 import { notifyFailure } from '../utils/errors'
+import type { AtomcodeModel, AtomcodeProbeResult, AtomcodeState } from '@shared/types'
 
 // 本页产生的通知统一标 AtomCode 来源：通知中心里跟日日新的消息一眼分开。
 function acNote(text: string, kind: '' | 'ok' | 'error' = '', opts: { stream?: string, detail?: string } = {}) {
@@ -31,16 +225,17 @@ function acFailure(raw: unknown, opts: { fallback?: string, prefix?: string } = 
   notifyFailure(raw, { ...opts, source: 'AtomCode' })
 }
 
-type AcModel = { id: string, upstream: string, name: string, context: number | null, images: boolean, levels: string[] }
+type AcModel = AtomcodeModel
+type AcProbe = AtomcodeProbeResult
 
 const { state } = useService()
-const ac = computed(() => (state.value.atomcode || {}) as Record<string, any>)
+const ac = computed<AtomcodeState>(() => state.value.atomcode || {})
 
-const models = computed<AcModel[]>(() => (ac.value.models || []) as AcModel[])
-const selection = computed<string[]>(() => (ac.value.selection || []) as string[])
+const models = computed<AcModel[]>(() => ac.value.models || [])
+const selection = computed<string[]>(() => ac.value.selection || [])
 const installed = computed(() => ac.value.installed === true)
 const loggedIn = computed(() => ac.value.loggedIn === true)
-const plan = computed(() => (ac.value.plan || null) as { planName: string, tier: string, remainingDays: number | null, expiresAt: string | null, quotaExhausted: boolean } | null)
+const plan = computed(() => ac.value.plan || null)
 const catalogSource = computed(() => String(ac.value.catalogSource || 'none'))
 
 const busy = computed(() => controlsBusy())
@@ -57,8 +252,8 @@ const owned = computed(() => slice.value.count)
 
 // 「接入信息」卡：装没装、登录了谁、什么套餐、走哪个口——这些原来只能靠步骤栏的短提示猜。
 const infoRows = computed<InfoRow[]>(() => {
-  const a = ac.value as Record<string, any>
-  const account = (a.account || null) as { username?: string, email?: string, expiresAt?: string | null } | null
+  const a = ac.value
+  const account = a.account || null
   const p = plan.value
   const planText = p
     ? p.planName + (p.tier ? ' · ' + p.tier : '') + (p.remainingDays != null ? ' · 剩 ' + p.remainingDays + ' 天' : '')
@@ -202,8 +397,7 @@ async function resetGateway() {
 // ── 勾选 ───────────────────────────────────────────────────────────────
 const checked = computed(() => new Set(selection.value))
 // 探测结果来自服务的 ac-refresh（真跑一遍可用性），拿不到时按"可用"对待。
-type AcProbe = { ok: boolean, reason: 'ok' | 'rejected' | 'inconclusive', detail: string | null }
-const probeMap = computed<Record<string, AcProbe>>(() => (ac.value.probe || {}) as Record<string, AcProbe>)
+const probeMap = computed<Record<string, AcProbe>>(() => ac.value.probe || {})
 function probeOf(model: AcModel) { return probeMap.value[model.upstream] }
 const rejectedModels = computed(() => models.value.filter(model => probeOf(model)?.reason === 'rejected'))
 const rejectedDetail = computed(() => (rejectedModels.value[0] ? probeOf(rejectedModels.value[0])?.detail || '未知原因' : ''))
@@ -215,8 +409,11 @@ async function toggle(model: AcModel, next: boolean) {
   }
   const ids = new Set(selection.value)
   if (next) ids.add(model.upstream); else ids.delete(model.upstream)
-  const envelope = await callAction('ac-selection', Array.from(ids), 20000, { keepNote: true })
-  if (!envelope.ok) acFailure(envelope.error, { fallback: '勾选更新失败' })
+  pushBusy('ac-selection')
+  try {
+    const envelope = await callAction('ac-selection', Array.from(ids), 20000, { keepNote: true })
+    if (!envelope.ok) acFailure(envelope.error, { fallback: '勾选更新失败' })
+  } finally { pushBusy(null) }
 }
 // 只看可用开关：过滤表格行（勾选记录不受影响，关掉开关全部回来）。
 const showUsable = ref(false)
@@ -273,8 +470,11 @@ async function onAcCheckAll(next: boolean) {
   const ids = new Set(selection.value)
   if (next) acCheckableVisible.value.forEach(id => ids.add(id))
   else acCheckableVisible.value.forEach(id => ids.delete(id))
-  const envelope = await callAction('ac-selection', Array.from(ids), 20000, { keepNote: true })
-  if (!envelope.ok) acFailure(envelope.error, { fallback: '勾选更新失败' })
+  pushBusy('ac-selection')
+  try {
+    const envelope = await callAction('ac-selection', Array.from(ids), 20000, { keepNote: true })
+    if (!envelope.ok) acFailure(envelope.error, { fallback: '勾选更新失败' })
+  } finally { pushBusy(null) }
 }
 
 // 单模型重测：只重跑这一条的哨兵词探测（省额度），结论并入缓存表。
@@ -286,7 +486,7 @@ async function retest(model: AcModel) {
   try {
     const envelope = await callAction('ac-probe', [model.upstream], 120000)
     if (!envelope.ok) throw new Error(envelope.error || '重测失败')
-    const r = (envelope.result || {}) as { probe?: Record<string, { reason?: string, detail?: string | null }> }
+    const r = (envelope.result || {}) as { probe?: Record<string, AcProbe> }
     const verdict = r.probe?.[model.upstream]
     acNote(verdict?.reason === 'ok'
       ? `${model.id} 重测通过。`
@@ -373,199 +573,6 @@ function openDoc(url?: string) { if (url) void window.bridge.openExternal(url) }
 
 onMounted(() => { gatewayInput.value = String(ac.value.gateway || '') })
 </script>
-
-<template>
-  <div class="plan" :class="{ 'rail-collapsed': railCollapsed }">
-    <!-- 左：步骤栏（放回左侧：上方横条占首屏黄金区） -->
-    <div class="plan-rail">
-      <StepRail v-model:active="active" :steps="rail" :collapsed="railCollapsed" @toggle="toggleRail">
-        <template #foot>
-          凭据只留在本机，客户端里只有转发口地址。
-        </template>
-      </StepRail>
-    </div>
-
-    <div class="plan-main">
-      <!-- 页头只在第 1 步显示：第 2 步的标题并入卡片、按钮并入表格工具行。 -->
-      <header v-if="active === 'install'" class="stage-head">
-        <div class="stage-title">
-          <h2>安装与登录 AtomCode</h2>
-          <p class="stage-sub">把 AtomCode 的免费模型接进 {{ targetName }}</p>
-        </div>
-        <div class="stage-actions">
-          <NButton size="small" :disabled="busy" title="重新检测本机是否已安装 AtomCode" @click="detect">重新检测</NButton>
-          <NButton size="small" type="primary" :disabled="busy || installed" @click="install">一键安装</NButton>
-          <NButton size="small" :disabled="busy || !installed" :title="loggedIn ? '已有登录凭据，重新登录会覆盖现有授权' : '弹出终端窗口执行 atomcode login，在窗口里完成登录授权'" @click="login">登录 AtomCode</NButton>
-        </div>
-      </header>
-
-      <!-- 第 1 步：安装与登录 -->
-      <section v-if="active === 'install'" class="pane" aria-label="安装与登录">
-        <div class="pane-head">
-          <h3>本机客户端</h3>
-          <p>先安装 AtomCode 并登录。点「登录」会弹出终端完成授权，完成后自动刷新目录；终端没弹出就在 PowerShell 里手动执行 <code>atomcode login</code>。</p>
-        </div>
-        <div class="pane-body">
-          <div class="field-row">
-            <span class="chip" :class="installed ? 'ok' : 'na'">{{ installed ? '已安装 · ' + (ac.version || '版本未知') : '未检测到 AtomCode' }}</span>
-            <span class="chip" :class="loggedIn ? 'ok' : 'na'">{{ loggedIn ? '已登录 · ' + (ac.account?.username || '—') : '未登录' }}</span>
-          <NButton size="tiny" text class="link-btn" @click="openDoc(ac.siteUrl as string)">AtomCode 官网 ↗</NButton>
-          <NButton size="tiny" text class="link-btn" @click="openDoc(ac.docsUrl as string)">官方文档 ↗</NButton>
-          </div>
-
-          <dl class="kv gateway-kv">
-            <div><dt>套餐</dt><dd :class="plan ? 'ok' : 'na'">{{ plan ? (plan.planName + (plan.remainingDays != null ? ' · 剩 ' + plan.remainingDays + ' 天' : '')) : '—' }}</dd></div>
-            <div><dt>目录来源</dt><dd :class="catalogSource === 'live' ? 'ok' : 'na'">{{ catalogSource === 'live' ? 'AtomCode 实时' : catalogSource === 'offline' ? '离线快照' : '—' }}</dd></div>
-            <div><dt>转发口</dt><dd class="mono" :class="ac.bridgeRunning ? 'ok' : 'na'">{{ ac.bridgeRunning ? ac.endpoint : '未启动' }}</dd></div>
-            <div v-if="ac.binary"><dt>二进制</dt><dd class="mono">{{ ac.binary }}</dd></div>
-          </dl>
-
-          <p class="install-cmd">安装命令：<code>{{ ac.install?.command }}</code></p>
-          <p v-if="ac.catalogError && catalogSource !== 'live'" class="inline-warn">实时目录不可用：{{ ac.catalogError }}</p>
-
-          <h4 class="sec-title">上游网关</h4>
-          <div class="field-row">
-            <NButton size="tiny" text class="link-btn" @click="showGateway = !showGateway">
-              {{ showGateway ? '收起' : '当前 ' + (ac.gateway || '官方默认') + '，点此修改' }}
-            </NButton>
-          </div>
-          <div v-if="showGateway" class="field-row">
-            <NInput v-model:value="gatewayInput" size="small" placeholder="https://api-ai.gitcode.com" :disabled="busy" />
-            <NButton size="small" :disabled="busy" @click="saveGateway">保存</NButton>
-            <NButton size="small" :disabled="busy || !ac.gatewayCustom" @click="resetGateway">恢复默认</NButton>
-            <span class="field-hint">需要走自己的代理时才改这里。</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- 第 2 步：选择模型 -->
-      <section v-else class="pane table-pane" aria-label="选择模型">
-        <div class="pane-head with-stats">
-          <div>
-            <h3>检测并挑选模型</h3>
-            <p>把 <span class="desc-tag">AtomCode</span> 的免费模型接进 <span class="desc-tag">{{ targetName }}</span>。<br>「可用」= 实测通过。</p>
-          </div>
-          <div class="stat-strip" role="group" aria-label="模型统计">
-            <div class="stat"><span class="stat-v">{{ models.length }}</span><span class="stat-k">模型</span></div>
-            <div class="stat"><span class="stat-v" :class="usableModels.length ? 'ok' : 'na'">{{ usableModels.length }}</span><span class="stat-k">可用</span></div>
-          </div>
-        </div>
-        <TableToolbar :checked="acAllChecked" :indeterminate="acAllIndeterminate"
-          :check-all-disabled="busy || !acCheckableVisible.length"
-          :usable-count="usableModels.length" :usable-disabled="busy || !usableModels.length"
-          :image-usable-count="acImageUsable.length"
-          :cancel-disabled="busy || !selection.length"
-          v-model:only-usable="showUsable"
-          :selected-count="selection.length"
-          @check-all="onAcCheckAll" @select-usable="bulk('available')" @select-image="bulk('image')" @select-none="bulk('none')">
-          <template #actions>
-            <NButton size="tiny" :disabled="busy || !installed" title="重新读取免费模型" @click="refreshCatalog">刷新 AC 目录</NButton>
-            <NButton size="tiny" :disabled="busy || !models.length" title="逐个测试模型可用性" @click="probeAll">检测 AC 全部</NButton>
-            <NButton size="tiny" :disabled="busy || !selection.length" title="只检测勾选的模型" @click="probeSelected">检测 AC 选中</NButton>
-          </template>
-        </TableToolbar>
-        <!-- daemon 挂了会降级网关探测：结论口径一致，但要告诉用户原因与出路。
-             不自动重登——atomcode login 必须弹终端走浏览器 OAuth，静默重试只会再弹一个黑窗。 -->
-        <p v-if="loggedIn && ac.probeVia === 'gateway'" class="probe-note">
-          本机 daemon 未就绪，已改走网关检测。持续出现时点
-          <NButton size="tiny" text type="primary" @click="login">重新登录</NButton>
-          恢复。
-        </p>
-        <div class="table-scroll" tabindex="0" role="region" aria-label="AtomCode 模型清单">
-          <ModelTable :models="acRows" source-prefix="AC · " aria-label="AtomCode 模型清单"
-            :model-results="{}" :available-models="[]" :excluded-models="[]" :probe="{}" :activity="[]"
-            :busy="busy" :empty-text="installed ? '登录后会自动读取模型清单。' : '先安装 AtomCode，再登录。'"
-            :status-map="acStatusMap" :checked-ids="selection" :disabled-ids="rejectedIds"
-            :checking-ids="retesting ? [retesting] : []"
-            @select="onAcSelect" @probe-one="onAcRetest" @detail="onAcDetail" />
-        </div>
-        <p v-if="rejectedModels.length" class="probe-note">
-          {{ rejectedModels.map(m => m.id).join('、') }} 被上游拒绝（{{ rejectedDetail }}），已禁止勾选。
-        </p>
-        <p class="legend">勾选 = 要写入。</p>
-      </section>
-
-      <footer class="page-foot">
-        <span>凭据只留在本机服务 · {{ ac.bridgeRunning ? '转发口 ' + ac.endpoint : '转发口未启动' }}</span>
-      </footer>
-    </div>
-
-    <div class="plan-aside">
-      <ConfigCard route="atomcode" :rows="infoRows" :inspection="inspection" />
-
-      <TargetCard :target="state.target || 'workbuddy'" :path="targetPath"
-        :summary="summary" :inspection="inspection" :busy="busy"
-        @switch="switchTarget" @recheck="recheck">
-        <template #extra>
-          <dl class="kv aside-kv">
-            <div><dt>登录态</dt><dd :class="loggedIn ? 'ok' : 'na'">{{ loggedIn ? (ac.account?.username || '已登录') : '未登录' }}</dd></div>
-            <div><dt>转发口</dt><dd class="mono" :class="ac.bridgeRunning ? 'ok' : 'na'">{{ ac.bridgeRunning ? '运行中' : '未启动' }}</dd></div>
-          </dl>
-        </template>
-      </TargetCard>
-
-      <WriteCard v-if="active === 'models' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
-        :write-disabled="busy || !canWrite" :write-reason="writeReason"
-        :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (ac.endpoint || '') + '/v1/chat/completions', keyAction: 'copy-atomcode-key', models: selection } : null"
-        :meta="Object.fromEntries(models.map((m: any) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
-        @write="writeConfirm = true" @remove="removeConfirm = true" />
-    </div>
-
-    <ConfirmModal :show="writeConfirm" title="确认写入配置" ok-text="确认写入" @close="writeConfirm = false" @ok="doWrite">
-      <section class="confirm-sec">
-        <h4>写入内容</h4>
-        <dl class="confirm-grid">
-          <dt>写入目标</dt><dd>{{ targetName }}</dd>
-          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
-          <dt>将写入模型</dt><dd>{{ selection.length }} 个（已勾选）</dd>
-          <dt>接入地址</dt><dd class="mono">{{ ac.endpoint }}</dd>
-          <dt>写入方式</dt><dd>只替换墨桥写入的条目</dd>
-        </dl>
-      </section>
-    </ConfirmModal>
-
-    <ConfirmModal :show="reloginConfirm" title="重新登录 AtomCode" ok-text="重新登录"
-      @close="reloginConfirm = false" @ok="doLogin">
-      <section class="confirm-sec">
-        <h4>已有登录凭据</h4>
-        <p>本机已登录{{ ac.account?.username ? '（' + ac.account.username + '）' : '' }}，重新登录会弹出终端窗口并覆盖现有授权。只想刷新目录的话，请用「刷新目录」。</p>
-        <p>浏览器授权完成后<b>请保持终端窗口打开</b>——墨桥靠它把新凭据写进配置；中途关掉窗口，墨桥会一直等到超时。</p>
-      </section>
-    </ConfirmModal>
-
-    <ConfirmModal :show="removeConfirm" title="确认移除配置" ok-text="确认移除" danger
-      @close="removeConfirm = false" @ok="doRemove">
-      <section class="confirm-sec">
-        <h4>移除内容</h4>
-        <dl class="confirm-grid">
-          <dt>写入目标</dt><dd>{{ targetName }}</dd>
-          <dt>目标文件</dt><dd class="mono">{{ targetPath }}</dd>
-          <dt>将移除条目</dt><dd>只移除墨桥写入的条目，你的配置不受影响</dd>
-        </dl>
-      </section>
-    </ConfirmModal>
-
-    <NModal :show="!!detail" @update:show="(v: boolean) => { if (!v) detail = null }">
-      <div v-if="detail" class="ac-detail" role="dialog" aria-modal="true" aria-label="模型详情">
-        <header class="ac-detail-head">
-          <div>
-            <h3>{{ detail.id }}</h3>
-            <p class="mono">{{ detail.upstream }}</p>
-          </div>
-          <NButton size="tiny" quaternary circle class="ac-detail-x" aria-label="关闭" @click="detail = null">×</NButton>
-        </header>
-        <dl class="ac-detail-grid">
-          <dt>上下文</dt><dd>{{ detail.context ? contextText(detail.context) + '（' + detail.context + ' tokens）' : '—' }}</dd>
-          <dt>推理档位</dt><dd>{{ detail.levels.join('、') || '—' }}</dd>
-          <dt>支持图像</dt><dd>{{ detail.images ? '是' : '否' }}</dd>
-          <dt>目录来源</dt><dd>{{ catalogSource === 'live' ? 'AtomCode 实时目录' : 'config.toml 离线快照' }}</dd>
-        </dl>
-        <p class="ac-detail-foot">客户端用 <code>{{ detail.id }}</code> 称呼它；转发口发出的模型名是 <code>{{ detail.upstream }}</code>。</p>
-      </div>
-    </NModal>
-  </div>
-</template>
 
 <style scoped>
 code { font-family: var(--mono); font-size: 11px; }
