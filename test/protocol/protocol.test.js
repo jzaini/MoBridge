@@ -35,17 +35,34 @@ test('推理档位：可映射就用 variant，不认识的档位报 400，无 v
   assert.throws(() => prepare(ask({ reasoning: { effort: 'medium' } }), [model({ reasoning: false })]), /Requested reasoning effort is not available/);
 });
 
-test('图片只收内联 data URL，模型未声明图片能力时拒绝', () => {
-  const png = 'data:image/png;base64,' + Buffer.from('fake-png-bytes').toString('base64');
+test('图片归一化：纯 base64、mime 不规范、带空白都能收；URL 与非图片数据拒绝', () => {
+  const pngData = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
+  const jpegData = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16, 1)]);
+  const png = 'data:image/png;base64,' + pngData.toString('base64');
   const request = prepare(ask({ messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: png } }] }] }), [model({ images: true })]);
   assert.equal(request.images.length, 1);
   assert.equal(request.images[0].filename, 'message-1-image-2.png');
+  assert.equal(request.images[0].mime, 'image/png');
   assert.match(JSON.parse(request.text)[0].content, /\[Attached image: message-1-image-2\.png\]/);
   assert.match(request.system, /Images are attached separately/);
+
+  // Qoder 形态①：纯 base64 无 dataURL 前缀——按魔数认出类型
+  const rawB64 = prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: jpegData.toString('base64') } }] }] }), [model({ images: true })]);
+  assert.equal(rawB64.images[0].mime, 'image/jpeg');
+  assert.match(rawB64.images[0].url, /^data:image\/jpeg;base64,/);
+  // Qoder 形态②：mime 自报不规范(image/jpg)——按魔数修正
+  const lying = prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpg;base64,' + jpegData.toString('base64') } }] }] }), [model({ images: true })]);
+  assert.equal(lying.images[0].mime, 'image/jpeg');
+  // Qoder 形态③：base64 带空白/换行(MIME 每 76 字符换行的老习惯)
+  const wrapped = 'data:image/png;base64,' + pngData.toString('base64').replace(/(.{10})/g, '$1\n');
+  const spaced = prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: wrapped } }] }] }), [model({ images: true })]);
+  assert.equal(spaced.images[0].mime, 'image/png');
 
   assert.throws(() => prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: png } }] }] }), [model({ images: false })]), /does not declare image input/);
   assert.throws(() => prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }] }), [model({ images: true })]), /base64 data URLs/);
   assert.throws(() => prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,!!!!' } }] }] }), [model({ images: true })]), /base64 data URLs/);
+  // 魔数不对的 base64(文本字节)同样拒绝——嗅探是安全边界，不放宽到"任意字节"
+  assert.throws(() => prepare(ask({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: Buffer.from('definitely not an image').toString('base64') } }] }] }), [model({ images: true })]), /base64 data URLs/);
   assert.throws(() => prepare(ask({ messages: [{ role: 'user', content: [{ type: 'audio', data: 'x' }] }] }), [model({ images: true })]), /Unsupported message content type/);
 });
 

@@ -8,6 +8,17 @@ export class BridgeError extends Error {
   }
 }
 
+// 图片魔数嗅探:PNG(89 50 4E 47)、JPEG(FF D8 FF)、GIF(GIF8)、WebP(RIFF…WEBP)。
+// 客户端自报的 mime 不可信(常见如把 jpeg 写成 image/jpg),以真实字节为准;
+// 认不出的类型不放行——上游只吃这四种。
+function sniffImageMime(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 4 && buf.toString('latin1', 0, 4) === 'GIF8') return 'image/gif';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
 // WorkBuddy 内置的档位名。用于判断"带了一个档位但模型没有 variants"这种情况，
 // 它与"带了一个模型不认识的档位"是两码事。
 const CLIENT_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -51,12 +62,19 @@ export function prepare(body, models) {
         if (p?.type !== 'image_url') throw new BridgeError('Unsupported message content type', 400, 'unsupported_content');
         if (!model.images) throw new BridgeError('OpenCode does not declare image input for this model', 400, 'unsupported_content');
         const url = p.image_url?.url;
-        // 只收内联图片：绝不把请求里的文件路径变成宿主机上的原生读文件动作。
-        const match = typeof url === 'string' && /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/.exec(url);
-        if (!match || Buffer.from(match[2], 'base64').toString('base64') !== match[2])
-          throw new BridgeError('Images must be PNG, JPEG, WebP or GIF base64 data URLs', 400, 'unsupported_content');
-        const filename = `message-${messageIndex + 1}-image-${partIndex + 1}.${match[1].split('/')[1]}`;
-        images.push({ type: 'file', mime: match[1], url, filename });
+        // 只收内联图片：绝不把请求里的远程地址/文件路径变成宿主机上的取回动作。
+        // 客户端(Qoder 等)发来的形态并不统一:标准 dataURL、纯 base64、mime 不规范
+        // (image/jpg)、base64 带空白都有。统一归一化:截掉 dataURL 前缀(如有)→
+        // 去空白 → 补 URL-safe 字符 → 字符集校验 → 按魔数嗅探真实类型,嗅探结果才是权威。
+        const raw = typeof url === 'string' ? url.trim() : '';
+        const comma = raw.indexOf(',');
+        const candidate = comma >= 0 && /^data:/i.test(raw.slice(0, comma)) ? raw.slice(comma + 1) : raw;
+        const b64 = candidate.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) ? Buffer.from(b64, 'base64') : null;
+        const mime = decoded && decoded.length > 12 ? sniffImageMime(decoded) : null;
+        if (!mime) throw new BridgeError('Images must be PNG, JPEG, WebP or GIF base64 data URLs', 400, 'unsupported_content');
+        const filename = `message-${messageIndex + 1}-image-${partIndex + 1}.${mime.split('/')[1]}`;
+        images.push({ type: 'file', mime, url: `data:${mime};base64,${decoded.toString('base64')}`, filename });
         return `[Attached image: ${filename}]`;
       }).join('\n');
     }
