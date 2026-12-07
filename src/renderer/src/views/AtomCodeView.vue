@@ -546,6 +546,7 @@ async function doWrite() {
     acNote(result.changed === false
       ? `${targetName.value} 配置已是最新，共 ${result.count ?? 0} 个 AtomCode 模型。${blockedNote}`
       : `写入完成：${result.count ?? 0} 个模型已写入 ${targetName.value}。${blockedNote}`, 'ok')
+    if (targetName.value === 'Qoder') acNote('Qoder 会稍后加载新配置：若模型未立即显示，请重启 Qoder 后查看。', 'ok')
     await inspectTargets()
   } catch (error) { acFailure(error) } finally { pushBusy(null) }
 }

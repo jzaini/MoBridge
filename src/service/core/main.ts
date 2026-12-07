@@ -476,7 +476,7 @@ async function writePublished(target, published) {
   if (target === 'qoder') {
     qoderInfo = await describeQoder(qoderOptions());
     const { file } = await resolveQoderConfig(qoderOptions());
-    return syncQoderProviders(published, endpoint, key, { file, allowEmpty: true, source: 'opencode' });
+    return syncQoderProviders(published, endpoint, key, { file, allowEmpty: true, source: 'opencode', labelOf: (m: { name?: string, id: string }) => `OC · ${m.name || m.id}` });
   }
   if (target === 'trae') {
     // Trae 采用引导式接入：实测直写 state.vscdb 走不通（Trae 启动时用云端数据重建
@@ -1099,6 +1099,8 @@ async function acCheckLoginState(): Promise<boolean> {
 //      重新登录只动了 config.toml，auth.toml 的 token 还是前一天签发的）——mtime/token 永远
 //      不变，只能实际重检凭据。30s 起、每 10s 一次（别 2s 一发地轰网关），凭据有效即完成。
 //   ③ 超时：消息里给明确出路（重试 / 回本页「重新检测」）。
+// 登录等待跳过开关：「停止检测」/跳过按钮触发——等待是页面级可中断操作,不该把用户锁满 170 秒。
+let acLoginSkip = false;
 async function acWaitForLogin(before: Awaited<ReturnType<typeof readAuth>>, deadlineMs = 170000) {
   const startedAt = Date.now();
   const beforeToken = typeof before.values.access_token === 'string' ? before.values.access_token as string : null;
@@ -1107,6 +1109,7 @@ async function acWaitForLogin(before: Awaited<ReturnType<typeof readAuth>>, dead
     await new Promise(resolve => setTimeout(resolve, 2000));
     if (stopping) return { ok: false, code: null, output: '本地服务正在停止，登录等待中断。' };
     const now = await readAuth();
+    if (acLoginSkip) return { ok: false, code: null, output: '登录等待已跳过：如已在终端完成登录，回本页点「重新检测」刷新状态。' };
     const token = typeof now.values.access_token === 'string' ? now.values.access_token as string : null;
     if (token && (!before.present || now.mtimeMs !== before.mtimeMs || token !== beforeToken))
       return { ok: true, code: 0, output: `已在弹出的终端里完成登录（${path.basename(now.file)} 已更新）。` };
@@ -1642,6 +1645,7 @@ try {
         // 浏览器 OAuth 必须有 TTY 才进得去：弹一个可见终端窗口让用户自己跑 `atomcode login`，
         // 这里只盯着 auth.toml 等结果。终端弹不出来（精简系统/非 Windows）才退回无头直跑。
         const before = await readAuth();
+        acLoginSkip = false;
         const opened = await openLoginTerminal(found.path);
         const result = opened.ok
           ? await acWaitForLogin(before)
@@ -1678,7 +1682,7 @@ try {
     // 「停止检测」：三线探测循环的统一中断开关（底部进度条上的停止按钮触发）。
     // 标志位让未开始的模型直接跳过；abort 掐断每线在跑的请求——否则要等各自超时
     // （OC 默认 300s），用户看到的就是「停止中」挂很久。
-    stopProbes: () => { probeStop.oc = probeStop.sn = probeStop.ac = true; for (const c of activeProbeScopes) c.abort(); activeProbeScopes.clear(); return { stopped: true }; } });
+    stopProbes: () => { probeStop.oc = probeStop.sn = probeStop.ac = true; acLoginSkip = true; for (const c of activeProbeScopes) c.abort(); activeProbeScopes.clear(); return { stopped: true }; } });
   // 端口此时已由 createServer 安装真实路由；registry 只发布这个实际监听端口。
   familyRegistry = await startFamilyRegistry({
     port, dataDir, version: process.env.MOBRIDGE_VERSION || '0.2.1',

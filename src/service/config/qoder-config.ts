@@ -79,7 +79,11 @@ export function qoderModelEntry(model, { idOf = (m: { upstream?: string, id?: st
     capabilities: { vision: model.images === true, thinking: { modes: [], supportsEffort: false, supportedEffortLevels: [] } },
   };
   if (Number(model.context) > 0) entry.contextWindow = Number(model.context);
-  const levels = Array.isArray(model.levels) ? model.levels.filter(Boolean) : [];
+  // Qoder daemon 校验 supportedEffortLevels 只允许 low/medium/high/xhigh/max(2026-12-07 实锤:
+  // AtomCode 新档位不在白名单会导致整个 provider 被 daemon 判定 invalid 拒收,条目整体失效)。
+  // 超出白名单的档位直接丢弃;过滤后为空则不声明 thinking 能力。
+  const QODER_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+  const levels = Array.isArray(model.levels) ? model.levels.filter(l => QODER_EFFORT_LEVELS.has(l)) : [];
   if (levels.length) {
     entry.capabilities = {
       vision: model.images === true,

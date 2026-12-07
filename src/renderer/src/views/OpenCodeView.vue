@@ -389,6 +389,7 @@ function feedbackFor(name: string, result: Record<string, any>, value?: unknown)
     if (result.canceled) note('已取消写入，配置未更改。', '')
     else if (result.changed === false) note(targetName(result.target) + ' 配置已是最新，共 ' + (result.count ?? 0) + ' 个模型。', 'ok')
     else note('写入完成，已将 ' + (result.count ?? 0) + ' 个可用模型写入 ' + targetName(result.target) + '。', 'ok')
+    if (targetName(result.target) === 'Qoder') note('Qoder 会稍后加载新配置：若模型未立即显示，请重启 Qoder 后查看。', 'ok')
   } else if (name === 'target') {
     note('已切换到 ' + targetName(result.target) + (result.migrated === false
       ? '（未改动旧目标配置；要写入请点「写入配置」，要摘除旧目标条目请用「移除配置」）。'

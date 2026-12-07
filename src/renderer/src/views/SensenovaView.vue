@@ -532,6 +532,7 @@ async function doWrite() {
     snNote(result.changed === false
       ? `${targetName.value} 配置已是最新，共 ${result.count ?? 0} 个日日新模型。`
       : `写入完成：${result.count ?? 0} 个模型已写入 ${targetName.value}。`, 'ok')
+      if (targetName.value === 'Qoder') snNote('Qoder 会稍后加载新配置：若模型未立即显示，请重启 Qoder 后查看。', 'ok', { stream: 'sn-import' })
     await inspectTargets()
   } catch (error) {
     snFailure(error)

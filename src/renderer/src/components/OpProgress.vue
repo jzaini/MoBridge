@@ -6,7 +6,7 @@
       <span v-if="op.detail || stopping" class="op-detail">{{ stopping ? '已请求停止，等在跑的请求收尾…' : op.detail }}</span>
       <span class="op-time">{{ seconds }}s</span>
       <NButton v-if="stoppable" size="tiny" quaternary class="op-stop" :loading="stopping"
-        :title="stopping ? '停止请求已受理，等在跑的请求收尾' : '停止本轮模型检测（已出的结论保留，未检测的标记为待检测）'"
+        :title="stopping ? '停止请求已受理，等在跑的请求收尾' : '跳过当前等待/检测（已出的结论保留）'"
         @click="stopProbe">{{ stopping ? '停止中' : '停止' }}</NButton>
       <span class="op-track" aria-hidden="true"><i /></span>
     </div>
@@ -27,7 +27,7 @@ import { callAction, currentOp } from '../composables/useService'
 const op = computed(() => currentOp.value)
 
 // 「停止检测」只在检测类操作时出现（label 来自 useService 的 OP_LABEL，探测统一叫「检测模型」）。
-const stoppable = computed(() => op.value?.label === '检测模型')
+const stoppable = computed(() => op.value?.label === '检测模型' || (op.value?.label || '').includes('登录授权'))
 // 停止是协作式中断：probe-stop 只设标志位、立即返回，服务层要等在跑的探测请求收尾才退出。
 // 「停止中」必须持续到浮层真正消失（op 清空），而不是 callAction 返回的那一刻——
 // 否则按钮闪一下就恢复原样，用户以为点了没反应（已实锤的反馈）。
