@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { upstreamChat, wrappedUpstreamError } from '../domain/atomcode.ts';
+import { sniffImageMime, readLocalImage } from '../domain/protocol.ts';
 
 // AtomCode 的本机转发口。为什么必须单独开一个：
 // 上游要注入 X-AtomCode-* 那组头和 Bearer token，客户端自己做不到；
@@ -32,6 +33,80 @@ function json(res: http.ServerResponse, status: number, data: unknown) {
 }
 
 const TRIP_ADVICE = '模型可能已从当前套餐下线或未启用，请回墨桥刷新目录重新校验。';
+
+/**
+ * 检测消息里是否包含图片(Anthropic 或 OpenAI 格式)。
+ * daemon 路径把对话 JSON.stringify 成文本,图片会变成 base64 字符串,模型看不到,
+ * 所以带图片的请求必须跳过 daemon,直接走网关。
+ */
+function hasImage(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  for (const msg of messages) {
+    const content = (msg as any)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (part?.type === 'image_url' || part?.type === 'image') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 图片归一化：把所有图片格式统一成干净的 data URL（OpenAI image_url 形状）。
+ * 与 protocol.ts prepare() 同口径——客户端(Qoder 等)发来的形态并不统一：
+ *   - Anthropic 形状: type=image + source.base64
+ *   - OpenAI 形状: type=image_url + url (data URL / 纯 base64 / file:// 本地路径)
+ * 归一化流程：截前缀 → 去空白 → 补 URL-safe → 字符集校验 → 魔数嗅探 → 重建干净 data URL。
+ * file:// 本地图片读文件(扩展名白名单 + 大小上限 + 魔数嗅探,防 SSRF/路径遍历)。
+ * 认不出的图片原样保留，下游按无图处理——不悄悄丢图也不报错中断。
+ */
+async function normalizeImageParts(messages: unknown): Promise<unknown> {
+  if (!Array.isArray(messages)) return messages;
+  return Promise.all(messages.map(async msg => {
+    const content = (msg as any)?.content;
+    if (!Array.isArray(content)) return msg;
+    const normalized = await Promise.all(content.map(async (part: any) => {
+      // Anthropic 形状: type=image + source.base64
+      if (part?.type === 'image' && part?.source?.type === 'base64') {
+        const b64 = String(part.source.data ?? '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) ? Buffer.from(b64, 'base64') : null;
+        const mime = decoded && decoded.length > 12 ? sniffImageMime(decoded) : null;
+        if (!mime) return part; // 认不出就原样保留,下游会按无图处理
+        return {
+          type: 'image_url',
+          image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
+        };
+      }
+      // OpenAI 形状: type=image_url
+      if (part?.type === 'image_url') {
+        const raw = typeof part.image_url?.url === 'string' ? part.image_url.url.trim() : '';
+        if (!raw) return part;
+        // file:// 本地图片:读文件 → 扩展名白名单 → 魔数嗅探
+        if (/^file:\/\//i.test(raw)) {
+          const { decoded, mime } = await readLocalImage(raw);
+          if (!mime) return part; // 认不出就原样保留
+          return {
+            type: 'image_url',
+            image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
+          };
+        }
+        // data URL 或纯 base64:截前缀 → 去空白 → 补 URL-safe → 字符集校验 → 魔数嗅探
+        const comma = raw.indexOf(',');
+        const candidate = comma >= 0 && /^data:/i.test(raw.slice(0, comma)) ? raw.slice(comma + 1) : raw;
+        const b64 = candidate.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) ? Buffer.from(b64, 'base64') : null;
+        const mime = decoded && decoded.length > 12 ? sniffImageMime(decoded) : null;
+        if (!mime) return part; // 认不出就原样保留
+        return {
+          type: 'image_url',
+          image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
+        };
+      }
+      return part;
+    }));
+    return { ...msg, content: normalized };
+  }));
+}
 
 // 流式转发前的"谎言过滤"：上游拒绝时把错误文本伪装成助手回复（SSE delta），
 // 一路转发的话客户端会把"参数错误"当成 AI 的回答。这里边转发边累计 delta 文本，
@@ -156,6 +231,10 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
       const upstream = found.upstream;
       body.model = upstream;
       ledgerModel = upstream; // 账本从这一刻起才认为"一次上游调用"成立
+      // 图片归一化（与 protocol.ts prepare() 同口径）：所有图片格式统一成干净的 data URL，
+      // 下游 daemon 路径的图片抽取才能统一处理。file:// 本地图片会被读成 data URL，
+      // 纯 base64 / 不规范 mime / 带空白也都会被归一化。
+      if (hasImage(body.messages)) body.messages = await normalizeImageParts(body.messages);
       // daemon 优先：签名由 daemon 用用户自己的登录态完成、直连 llm-api 真端点；
       // 不可用（未安装/未登录/启动失败）或调用失败时回落 api-ai 网关薄代理。
       if (daemon) {

@@ -649,7 +649,7 @@ async function probeOneModel(model, signal = probeAbort.signal) {
   try {
     // OpenCode 目录里明说没有工具能力的模型不必浪费一次探测。
     if (model.toolcall === false) throw new BridgeError('OpenCode catalog does not advertise tool support', 502, 'invalid_tool_call');
-    await probeModel({ complete: token => runtime.backend.complete(prepare(probeBody(model, token), models), AbortSignal.any([signal, deadline.signal]), meta) });
+    await probeModel({ complete: async token => runtime.backend.complete(await prepare(probeBody(model, token), models), AbortSignal.any([signal, deadline.signal]), meta) });
     await record(model.id, true, undefined, undefined, undefined, elapsed(), 'probe', undefined, meta);
   } catch (cause) {
     // 主动停止掐断的请求不算结论：不修复、不记录，该模型保留上一次判定
@@ -668,7 +668,7 @@ async function probeOneModel(model, signal = probeAbort.signal) {
       try {
         const chatModel = { ...model, chatOnly: true };
         const chatBudget = Math.max(5000, Math.min(30000, Math.round(timeoutMs / 2)));
-        await runtime.backend.complete(prepare({ model: model.id, messages: [{ role: 'user', content: 'Reply only OK.' }] }, [chatModel]), AbortSignal.any([signal, AbortSignal.timeout(chatBudget)]));
+        await runtime.backend.complete(await prepare({ model: model.id, messages: [{ role: 'user', content: 'Reply only OK.' }] }, [chatModel]), AbortSignal.any([signal, AbortSignal.timeout(chatBudget)]));
         await record(model.id, true, '工具转换不兼容：' + e.message, undefined, 'chat_only', elapsed(), 'probe', true);
       } catch (chatError: any) {
         if (!stopping) await record(model.id, false, chatError.message, chatError.status, chatError.code, elapsed(), 'probe');
@@ -1150,9 +1150,57 @@ const acDaemonSelection = async (upstream: string): Promise<{ rt: DaemonRuntime;
 const acDaemonComplete = async (upstream: string, messages: Array<Record<string, unknown>>, tools: Array<Record<string, unknown>>, signal?: AbortSignal) => {
   const via = await acDaemonSelection(upstream);
   if (!via) return null;
+  // 图片不能塞进 message 文本（daemon 的 message 只吃纯文本，base64 会被上游以"参数错误"拒绝），
+  // 必须抽出来走 images 字段（ImageInput 结构体：{ data, media_type }）。
+  // 关键：只传最后一条 user 消息的图片，历史图片只保留占位符文本。
+  // 原因：daemon 的 images 字段会把所有图片都送给模型，如果传整个历史的图片，
+  // 模型会混淆哪张是当前图（2026-12-09 实测：82 张历史图导致模型回复"附件 #10"）。
+  const images: Array<{ data: string; media_type: string }> = [];
+  // 找到最后一条 user 消息的索引
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') { lastUserIdx = i; break; }
+  }
+  const stripped = messages.map((m, mi) => {
+    const content = m.content;
+    if (!Array.isArray(content)) return m;
+    // 只有最后一条 user 消息才抽取图片，其他消息的图片只换成占位符
+    const shouldExtractImages = mi === lastUserIdx;
+    const parts = content.map((p: any) => {
+      const url = p?.type === 'image_url' ? p.image_url?.url : p?.type === 'image' ? p.source?.data : null;
+      if (typeof url !== 'string' || !url) return p;
+      if (shouldExtractImages) {
+        // 提取 base64 数据和 media_type（normalizeImageParts 已产出干净 data URL）
+        let base64Data: string;
+        let mediaType = 'image/png';
+        if (url.startsWith('data:')) {
+          const match = url.match(/^data:([^;]+);base64,(.+)$/);
+          if (match) {
+            mediaType = match[1];
+            base64Data = match[2];
+          } else {
+            base64Data = url.split(',')[1] || url;
+          }
+        } else {
+          base64Data = url;
+        }
+        // 去空白 + 补 URL-safe 字符（normalizeImageParts 应已处理，这里兜底）
+        base64Data = base64Data.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        // 规范化 mime：image/jpg → image/jpeg
+        if (mediaType === 'image/jpg') mediaType = 'image/jpeg';
+        images.push({ data: base64Data, media_type: mediaType });
+        return { type: 'text', text: `[图片附件 #${images.length}]` };
+      } else {
+        // 历史图片：只保留占位符，不传给 daemon
+        return { type: 'text', text: '[历史图片]' };
+      }
+    });
+    return { ...m, content: parts };
+  });
   const reply = await daemonChat({
     endpoint: via.rt.endpoint, token: via.rt.token,
-    message: buildDaemonCompletionMessage(messages, tools),
+    message: buildDaemonCompletionMessage(stripped, tools),
+    images: images.length ? images : undefined,
     provider: via.selection,
     // 授权档位是用户设置项（settings.json 的 atomcodeApprovalMode），不再写死。
     approvalMode: serviceSettings.atomcodeApprovalMode,

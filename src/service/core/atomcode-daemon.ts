@@ -100,11 +100,16 @@ export interface DaemonChatResult {
 
 /** 调 daemon /chat（SSE）：按契约抽 content/reasoning，done 为终止事件。
  *  approval_mode 默认 build：模型愿意申报动作（plan 档会让模型拒绝写入、只出计划——2026-11-18 实测踩坑）；
- *  daemon 原生工具的权限请求一律自动拒绝——执行权在外部客户端，拒绝反馈会逼模型走 calls 信封。 */
-export async function daemonChat({ endpoint, token, message, provider, reasoningEffort, workingDir, approvalMode = 'build', timeoutMs = 300000, signal }: {
+ *  daemon 原生工具的权限请求一律自动拒绝——执行权在外部客户端，拒绝反馈会逼模型走 calls 信封。
+ *  images：图片附件（{ data, media_type } 数组）。daemon 的 message 字段只吃纯文本，
+ *  图片必须走 images 字段才能真正进到模型（2026-12-09 实测：images 里的图模型看得见，
+ *  而 attachments 字段、message 里嵌 base64、走网关 image_url 都无效或被拒绝）。
+ *  ImageInput 结构体：{ data: base64字符串（不含 data: 前缀）, media_type: 'image/png' }。 */
+export async function daemonChat({ endpoint, token, message, images, provider, reasoningEffort, workingDir, approvalMode = 'build', timeoutMs = 300000, signal }: {
   endpoint: string;
   token: string;
   message: string;
+  images?: Array<{ data: string; media_type: string }>;
   provider?: string;
   reasoningEffort?: string;
   workingDir: string;
@@ -117,6 +122,7 @@ export async function daemonChat({ endpoint, token, message, provider, reasoning
     working_dir: workingDir,
     approval_mode: approvalMode,
   };
+  if (images?.length) body.images = images;
   if (provider) body.provider = provider;
   if (reasoningEffort) body.reasoning_effort = reasoningEffort;
   const res = await fetch(`${endpoint}/chat`, {

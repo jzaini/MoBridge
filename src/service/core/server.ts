@@ -112,7 +112,7 @@ export function createServer({ server = http.createServer(), key, selectModel, b
       if (active.size > 4) throw new BridgeError('At most four requests may run at once', 429, 'busy');
       const body = await readBody(req);
       model = body.model;
-      const request = prepare(body, getModels());
+      const request = await prepare(body, getModels());
       // 请求校验通过后，模型用的是上游 id（而不是客户端可见 id），下游全部按它记账。
       model = request.model.id;
       meta = { tools: request.tools.length, model: request.model.id, ...(onActivity ? { activity: onActivity } : {}) };
