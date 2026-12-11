@@ -4,7 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { upstreamChat, wrappedUpstreamError } from '../domain/atomcode.ts';
-import { sniffImageMime, readLocalImage } from '../domain/protocol.ts';
+import { detectFormat, normalizeRequest, convertResponse, convertStreamChunk, normalizeImageContent, type WireFormat } from '../domain/protocol-adapters.ts';
 
 // AtomCode 的本机转发口。为什么必须单独开一个：
 // 上游要注入 X-AtomCode-* 那组头和 Bearer token，客户端自己做不到；
@@ -51,62 +51,7 @@ function hasImage(messages: unknown): boolean {
   return false;
 }
 
-/**
- * 图片归一化：把所有图片格式统一成干净的 data URL（OpenAI image_url 形状）。
- * 与 protocol.ts prepare() 同口径——客户端(Qoder 等)发来的形态并不统一：
- *   - Anthropic 形状: type=image + source.base64
- *   - OpenAI 形状: type=image_url + url (data URL / 纯 base64 / file:// 本地路径)
- * 归一化流程：截前缀 → 去空白 → 补 URL-safe → 字符集校验 → 魔数嗅探 → 重建干净 data URL。
- * file:// 本地图片读文件(扩展名白名单 + 大小上限 + 魔数嗅探,防 SSRF/路径遍历)。
- * 认不出的图片原样保留，下游按无图处理——不悄悄丢图也不报错中断。
- */
-async function normalizeImageParts(messages: unknown): Promise<unknown> {
-  if (!Array.isArray(messages)) return messages;
-  return Promise.all(messages.map(async msg => {
-    const content = (msg as any)?.content;
-    if (!Array.isArray(content)) return msg;
-    const normalized = await Promise.all(content.map(async (part: any) => {
-      // Anthropic 形状: type=image + source.base64
-      if (part?.type === 'image' && part?.source?.type === 'base64') {
-        const b64 = String(part.source.data ?? '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-        const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) ? Buffer.from(b64, 'base64') : null;
-        const mime = decoded && decoded.length > 12 ? sniffImageMime(decoded) : null;
-        if (!mime) return part; // 认不出就原样保留,下游会按无图处理
-        return {
-          type: 'image_url',
-          image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
-        };
-      }
-      // OpenAI 形状: type=image_url
-      if (part?.type === 'image_url') {
-        const raw = typeof part.image_url?.url === 'string' ? part.image_url.url.trim() : '';
-        if (!raw) return part;
-        // file:// 本地图片:读文件 → 扩展名白名单 → 魔数嗅探
-        if (/^file:\/\//i.test(raw)) {
-          const { decoded, mime } = await readLocalImage(raw);
-          if (!mime) return part; // 认不出就原样保留
-          return {
-            type: 'image_url',
-            image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
-          };
-        }
-        // data URL 或纯 base64:截前缀 → 去空白 → 补 URL-safe → 字符集校验 → 魔数嗅探
-        const comma = raw.indexOf(',');
-        const candidate = comma >= 0 && /^data:/i.test(raw.slice(0, comma)) ? raw.slice(comma + 1) : raw;
-        const b64 = candidate.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-        const decoded = /^[A-Za-z0-9+/]+={0,2}$/.test(b64) ? Buffer.from(b64, 'base64') : null;
-        const mime = decoded && decoded.length > 12 ? sniffImageMime(decoded) : null;
-        if (!mime) return part; // 认不出就原样保留
-        return {
-          type: 'image_url',
-          image_url: { url: `data:${mime};base64,${decoded!.toString('base64')}` },
-        };
-      }
-      return part;
-    }));
-    return { ...msg, content: normalized };
-  }));
-}
+// normalizeImageParts 已移到 protocol-adapters.ts 的 normalizeImageContent，两个桥共用。
 
 // 流式转发前的"谎言过滤"：上游拒绝时把错误文本伪装成助手回复（SSE delta），
 // 一路转发的话客户端会把"参数错误"当成 AI 的回答。这里边转发边累计 delta 文本，
@@ -163,6 +108,52 @@ function clientSoftware(req: http.IncomingMessage) {
   return String(req.headers['x-mobridge-client'] || req.headers['user-agent'] || 'unknown').slice(0, 120);
 }
 
+/**
+ * 创建 SSE 格式转换 Transform：把 Chat Completions 的 SSE chunk 转成目标格式的 SSE 事件。
+ * 用于 AC 网关流式路径——上游发的是 Chat Completions SSE，客户端要的是 Responses/Anthropic SSE。
+ */
+function createSseFormatConverter(format: WireFormat) {
+  let buffer = '';
+  let isFirst = true;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      buffer += chunk.toString();
+      // 按 SSE 事件边界分割
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() ?? ''; // 最后一段可能不完整，留到下次
+      for (const part of parts) {
+        const line = part.trim();
+        if (!line || line.startsWith(':')) continue; // 注释/心跳
+        if (!line.startsWith('data: ')) continue;
+        const data = line.slice(6);
+        if (data === '[DONE]') { this.push('data: [DONE]\n\n'); continue; }
+        try {
+          const chunk = JSON.parse(data) as Record<string, unknown>;
+          const converted = convertStreamChunk(chunk, format, isFirst);
+          if (converted) {
+            this.push(converted);
+            if (chunk.choices?.[0]?.finish_reason) isFirst = false;
+          }
+        } catch { /* 跳过无法解析的 chunk */ }
+      }
+      callback();
+    },
+    flush(callback) {
+      if (buffer.trim()) {
+        const line = buffer.trim();
+        if (line.startsWith('data: ')) {
+          try {
+            const chunk = JSON.parse(line.slice(6)) as Record<string, unknown>;
+            const converted = convertStreamChunk(chunk, format, isFirst);
+            if (converted) this.push(converted);
+          } catch { /* ignore */ }
+        }
+      }
+      callback();
+    },
+  });
+}
+
 export interface DaemonCompleteResult {
   content: string;
   tool_calls: Array<{ id: string, type: 'function', function: { name: string, arguments: string } }>;
@@ -212,13 +203,20 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
         return json(res, 200, { ok: true, provider: 'atomcode', endpoint: `http://127.0.0.1:${boundPort}`, models: state.models.length, loggedIn: !!state.token });
       if (req.method === 'GET' && route === '/v1/models')
         return json(res, 200, { object: 'list', data: state.models.map(model => ({ id: model.id, object: 'model', owned_by: 'atomcode', name: model.id })) });
-      if (req.method !== 'POST' || route !== '/v1/chat/completions')
-        return json(res, 404, { error: { message: 'Not found' } });
+      // 推理转发口：支持三种 LLM 协议格式
+      //   /v1/chat/completions  — OpenAI Chat Completions (v1)
+      //   /v1/responses        — OpenAI Responses API (v2)
+      //   /v1/messages         — Anthropic Messages API
+      if (!['/v1/chat/completions', '/v1/responses', '/v1/messages'].includes(route)) return json(res, 404, { error: { message: 'Not found' } });
+      if (req.method !== 'POST') return json(res, 404, { error: { message: 'Not found' } });
       if (active.size > 4) return json(res, 429, { error: { message: 'At most four requests may run at once' } });
       if (!state.token) return json(res, 503, { error: { message: 'AtomCode 未登录或 token 已失效，请在接入页重新登录' } });
       if (!state.models.length) return json(res, 503, { error: { message: '没有可用模型，请先刷新 CodingPlan 目录' } });
-      const body = await readBody(req);
-      const original = body.model;
+      const format: WireFormat = detectFormat(route);
+      const rawBody = await readBody(req);
+      // 归一到 Chat Completions（图片 + 消息结构 + tools 格式）
+      const body = await normalizeRequest(rawBody, format);
+      const original = String(body.model ?? '');
       // 客户端发来的可能是展示名（`AC · xxx`），也可能是上游真名（旧配置/手写配置）。
       // 两种都认，但认不出来时不能悄悄改投第一个模型——那会让用户选了 A 却跑在 B 上，
       // 还看不出任何异常，所以这里直接报错并列出可用模型。
@@ -231,10 +229,8 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
       const upstream = found.upstream;
       body.model = upstream;
       ledgerModel = upstream; // 账本从这一刻起才认为"一次上游调用"成立
-      // 图片归一化（与 protocol.ts prepare() 同口径）：所有图片格式统一成干净的 data URL，
-      // 下游 daemon 路径的图片抽取才能统一处理。file:// 本地图片会被读成 data URL，
-      // 纯 base64 / 不规范 mime / 带空白也都会被归一化。
-      if (hasImage(body.messages)) body.messages = await normalizeImageParts(body.messages);
+      // 图片归一化已由 normalizeRequest 统一处理（与 protocol.ts prepare() 同口径）。
+
       // daemon 优先：签名由 daemon 用用户自己的登录态完成、直连 llm-api 真端点；
       // 不可用（未安装/未登录/启动失败）或调用失败时回落 api-ai 网关薄代理。
       if (daemon) {
@@ -244,26 +240,41 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
             const message: Record<string, unknown> = { role: 'assistant', content: reply.content };
             if (reply.reasoning) message.reasoning_content = reply.reasoning;
             if (reply.tool_calls.length) message.tool_calls = reply.tool_calls;
-            const payload = {
+            const chatResult = {
               id: 'chatcmpl-' + randomBytes(12).toString('hex'),
               object: 'chat.completion',
               created: Math.floor(Date.now() / 1000),
               model: original,
               choices: [{ index: 0, message, finish_reason: reply.tool_calls.length ? 'tool_calls' : 'stop' }],
+              ...(reply.reasoning ? {} : {}),
             };
+            // 转换到客户端原始格式
+            const converted = convertResponse(chatResult, format, original);
             // 客户端要流式就按 SSE 一次性下发（daemon 已聚合完毕），否则直接 JSON。
             ledgerReport({ ok: true }); // daemon 聚合路径不透出 usage：缺失记 null，墨镜单列计数
             if (body.stream) {
               res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-              const delta: Record<string, unknown> = { role: 'assistant', content: reply.content };
-              if (reply.reasoning) delta.reasoning_content = reply.reasoning;
-              if (reply.tool_calls.length) delta.tool_calls = reply.tool_calls;
-              res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta }] }) + '\n\n');
-              res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: payload.choices[0].finish_reason }] }) + '\n\n');
-              res.end('data: [DONE]\n\n');
+              if (format === 'chat') {
+                const delta: Record<string, unknown> = { role: 'assistant', content: reply.content };
+                if (reply.reasoning) delta.reasoning_content = reply.reasoning;
+                if (reply.tool_calls.length) delta.tool_calls = reply.tool_calls;
+                res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta }] }) + '\n\n');
+                res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: chatResult.choices[0].finish_reason }] }) + '\n\n');
+                res.end('data: [DONE]\n\n');
+              } else {
+                // Responses / Anthropic：把完整 result 拆成目标格式的 SSE 事件
+                const chunk = {
+                  id: chatResult.id,
+                  model: original,
+                  choices: [{ index: 0, delta: { role: 'assistant', content: reply.content, ...(reply.tool_calls.length ? { tool_calls: reply.tool_calls } : {}) }, finish_reason: chatResult.choices[0].finish_reason }],
+                };
+                const convertedStream = convertStreamChunk(chunk, format, true);
+                if (convertedStream) res.write(convertedStream);
+                res.end('data: [DONE]\n\n');
+              }
               return;
             }
-            return json(res, 200, payload);
+            return json(res, 200, converted);
           }
         } catch (error) {
           // daemon 路径失败不直接报给客户端：回落网关，若网关也失败才真正报错。
@@ -282,8 +293,15 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
         if (!response.body) return res.end();
         let tripped: string | null = null;
         const filter = sseErrorFilter(wrapped => { tripped = wrapped; });
-        // end:false —— 掐断时管道不能抢先结束响应，错误事件由下面这段补发。
-        Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]).pipe(filter).pipe(res, { end: false });
+        const source = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
+        if (format === 'chat') {
+          // chat 格式：直接透传
+          source.pipe(filter).pipe(res, { end: false });
+        } else {
+          // Responses / Anthropic：逐 chunk 转换 SSE 格式
+          const converter = createSseFormatConverter(format);
+          source.pipe(filter).pipe(converter).pipe(res, { end: false });
+        }
         await new Promise<void>(resolve => {
           filter.once('end', () => resolve());
           filter.once('close', () => resolve());
@@ -307,9 +325,9 @@ export async function startAtomcodeBridge({ dataDir, getState, port, daemon, onC
           return json(res, 502, { error: { message: `上游拒绝了该模型：${wrapped}。${TRIP_ADVICE}` } });
         }
         ledgerReport({ ok: true, usage: payload.usage ?? null });
-        // 客户端只认得自己给的那个 id，把上游真名换回去。
-        payload.model = original;
-        json(res, 200, payload);
+        // 转换到客户端原始格式
+        const converted = convertResponse(payload, format, String(original));
+        json(res, 200, converted);
       }
     } catch (error) {
       if (controller.signal.aborted) return;

@@ -42,9 +42,12 @@ Electron 壳层(主进程/preload/渲染层)+ 纯 Node 服务层(由主进程 fo
 
 ```
 客户端(WorkBuddy / DSH / Qoder / …)
-   │  OpenAI 兼容接口(127.0.0.1:31280,AtomCode 口 31282)
+   │  三种 LLM 协议格式（127.0.0.1:31280,AtomCode 口 31282）
+   │  · /v1/chat/completions  — OpenAI Chat Completions (v1)
+   │  · /v1/responses        — OpenAI Responses API (v2)
+   │  · /v1/messages         — Anthropic Messages API
    ▼
-墨桥服务层(鉴权 → 模型名还原 → 判定缓存 → OpenCode / AtomCode / 日日新)
+墨桥服务层(鉴权 → 格式归一 → 模型名还原 → 判定缓存 → OpenCode / AtomCode / 日日新)
    │                              │
    ▼                              ▼
 上游免费模型                  写入目标配置(只动自己的条目)
@@ -67,3 +70,5 @@ npm run build:win  # NSIS 安装包(发版)
 ## License
 
 MIT
+
+> AI生成

@@ -4,6 +4,7 @@ import { bearerOf, envelope, tokenEquals } from '@mofamily/kernel';
 import { FAMILY_PRODUCT_ID } from './family.ts';
 import { clientModelID } from '../domain/model-status.ts';
 import { prepare, sendSSE, BridgeError } from '../domain/protocol.ts';
+import { detectFormat, normalizeRequest, convertResponse, convertStreamChunk, type WireFormat } from '../domain/protocol-adapters.ts';
 
 // 本地转发口只服务于本机的原生客户端：Bearer 口令用定时安全比较，
 // 浏览器来源一律拒绝（同源脚本没有理由访问推理接口）。
@@ -43,7 +44,7 @@ export function createServer({ server = http.createServer(), key, selectModel, b
     const controller = new AbortController(); active.add(controller);
     // 客户端断开要当成取消：继续跑下去只会浪费上游额度，还会把半途的结果当成完成。
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-    let heartbeat, model, started, streamStart, attempted = false, meta: any = {};
+    let heartbeat, model, started, streamStartId, attempted = false, meta: any = {};
     try {
       if (req.method === 'GET' && route === '/health') return json(res, 200, status());
       // 家族只读端点保持现有 /health、/v1/models 兼容，同时返回 kernel 版本信封。
@@ -108,9 +109,18 @@ export function createServer({ server = http.createServer(), key, selectModel, b
         if (action === 'remove') return json(res, 200, await atomcode.remove());
         return json(res, 404, { error: { message: 'Not found' } });
       }
-      if (req.method !== 'POST' || route !== '/v1/chat/completions') return json(res, 404, { error: { message: 'Not found' } });
+      // 推理转发口：支持三种 LLM 协议格式
+      //   /v1/chat/completions  — OpenAI Chat Completions (v1)
+      //   /v1/responses        — OpenAI Responses API (v2)
+      //   /v1/messages         — Anthropic Messages API
+      // 统一归一到 Chat Completions 发给上游，响应再转回原格式。
+      if (!['/v1/chat/completions', '/v1/responses', '/v1/messages'].includes(route)) return json(res, 404, { error: { message: 'Not found' } });
+      if (req.method !== 'POST') return json(res, 404, { error: { message: 'Not found' } });
       if (active.size > 4) throw new BridgeError('At most four requests may run at once', 429, 'busy');
-      const body = await readBody(req);
+      const format: WireFormat = detectFormat(route);
+      const rawBody = await readBody(req);
+      // 归一到 Chat Completions（图片 + 消息结构 + tools 格式）
+      const body = await normalizeRequest(rawBody, format);
       model = body.model;
       const request = await prepare(body, getModels());
       // 请求校验通过后，模型用的是上游 id（而不是客户端可见 id），下游全部按它记账。
@@ -124,11 +134,18 @@ export function createServer({ server = http.createServer(), key, selectModel, b
         res.write(': validating model response before emission\n\n');
         heartbeat = setInterval(() => res.write(': waiting\n\n'), 10000);
         // 上游真的开始出内容时就把 role 分片发出去，客户端不用等到整段回答完成才看到"开始了"。
+        let streamStartId: string | null = null;
         meta.activity = progress => {
-          if (progress.content === true && !streamStart && !controller.signal.aborted && !res.destroyed && !res.writableEnded) {
-            streamStart = { id: `chatcmpl-${randomUUID()}`, created: Math.floor(Date.now() / 1000) };
-            res.write(`data: ${JSON.stringify({ ...streamStart, object: 'chat.completion.chunk', model: body.model,
-              choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+          if (progress.content === true && !streamStartId && !controller.signal.aborted && !res.destroyed && !res.writableEnded) {
+            streamStartId = `chatcmpl-${randomUUID()}`;
+            if (format === 'chat') {
+              res.write(`data: ${JSON.stringify({ id: streamStartId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: rawBody.model,
+                choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+            } else if (format === 'responses') {
+              res.write(`data: ${JSON.stringify({ type: 'response.created', response: { id: `resp_${streamStartId.slice(8)}`, object: 'response', status: 'in_progress', model: rawBody.model ?? '' } })}\n\n`);
+            } else if (format === 'anthropic') {
+              res.write(`data: ${JSON.stringify({ type: 'message_start', message: { id: `msg_${streamStartId.slice(8)}`, type: 'message', role: 'assistant', content: [], model: rawBody.model ?? '' } })}\n\n`);
+            }
           }
           onActivity?.(progress);
         };
@@ -141,12 +158,26 @@ export function createServer({ server = http.createServer(), key, selectModel, b
       // 墨镜账本（T1.4）要 token 数：usage 挂在 meta 上随 onResult 下去（失败时本来就没有）。
       if (result && typeof result === 'object' && result.usage) meta.usage = result.usage;
       await onResult(model, true, undefined, undefined, undefined, Math.round(performance.now() - started), 'request', undefined, meta);
-      result.model = body.model;
+      result.model = rawBody.model;
       if (body.stream) {
-        if (streamStart) Object.assign(result, streamStart);
-        sendSSE(res, result, body.stream_options?.include_usage, !!streamStart);
+        if (format === 'chat') {
+          if (streamStartId) Object.assign(result, { id: streamStartId });
+          sendSSE(res, result, (body.stream_options as any)?.include_usage, !!streamStartId);
+        } else {
+          // Responses / Anthropic：把完整 result 拆成目标格式的 SSE 事件序列
+          const choice = (result.choices?.[0] ?? {}) as Record<string, any>;
+          const message = choice.message ?? {};
+          const chunk = {
+            id: streamStartId ?? result.id,
+            model: rawBody.model,
+            choices: [{ index: 0, delta: { role: 'assistant', content: message.content ?? '', ...(message.tool_calls ? { tool_calls: message.tool_calls } : {}) }, finish_reason: choice.finish_reason ?? null }],
+          };
+          const converted = convertStreamChunk(chunk, format, !streamStartId);
+          if (converted) res.write(converted);
+          res.end('data: [DONE]\n\n');
+        }
       }
-      else json(res, 200, result);
+      else json(res, 200, convertResponse(result, format, rawBody.model));
     } catch (e: any) {
       if (controller.signal.aborted) return;
       const message = e.name === 'TimeoutError' ? 'Model request timed out' : e.message;
