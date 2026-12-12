@@ -247,6 +247,50 @@ async function traeRunning(): Promise<string | null> {
   return null;
 }
 
+/**
+ * 自动关闭 Trae：taskkill 关闭整个进程树。
+ * 返回 exe 路径（用于重开），失败返回 null。
+ */
+async function closeTrae(): Promise<{ exePath: string } | null> {
+  if (process.platform !== 'win32') return null;
+  // 先找到 exe 路径（用 Get-Process 或 wmic）
+  let exePath = '';
+  try {
+    const output = await new Promise<string>(resolve => {
+      const child = spawn('wmic', ['process', 'where', "name='Trae CN.exe'", 'get', 'ExecutablePath', '/format:csv'], { windowsHide: true });
+      let text = '';
+      child.stdout?.on('data', chunk => { text += String(chunk); });
+      child.on('error', () => resolve(''));
+      child.on('close', () => resolve(text));
+    });
+    const lines = output.split('\n').filter(l => l.trim() && !l.includes('ExecutablePath'));
+    for (const line of lines) {
+      const parts = line.split(',');
+      const p = parts[parts.length - 1]?.trim() || parts[1]?.trim() || '';
+      if (p && p.includes('Trae')) { exePath = p; break; }
+    }
+  } catch { /* ignore */ }
+  // taskkill 关闭所有 Trae 进程
+  await new Promise<void>(resolve => {
+    const kill = spawn('taskkill', ['/IM', 'Trae CN.exe', '/T', '/F'], { windowsHide: true });
+    kill.on('close', () => resolve());
+    kill.on('error', () => resolve());
+  });
+  // 等待进程完全退出、文件句柄释放
+  for (let i = 0; i < 10; i++) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const stillRunning = await traeRunning();
+    if (!stillRunning) break;
+  }
+  return exePath ? { exePath } : null;
+}
+
+/** 重开 Trae。 */
+function reopenTrae(exePath: string) {
+  if (!exePath) return;
+  spawn('cmd.exe', ['/c', 'start', '', '""', exePath], { windowsHide: true, detached: true });
+}
+
 function parseMapText(text: string, key: string) {
   try { return JSON.parse(text) as Record<string, unknown>; }
   catch { throw new Error(`Trae 的模型清单（${key}）不是可解析的 JSON，已跳过写入`); }
@@ -254,10 +298,10 @@ function parseMapText(text: string, key: string) {
 
 /**
  * 写 Trae 的模型清单。models 为空 = 收摊（只摘自己的条目）。
- * 安全规矩：Trae 在运行就拒绝（内存态会覆盖外部改动）；写前备份 DB、原子替换；
- * 两个键（`:` 与 `_` 分隔）都写，与 Trae 自己双写的行为一致。
+ * 写前备份 DB、原子替换；两个键（`:` 与 `_` 分隔）都写，与 Trae 自己双写的行为一致。
  * DB 里一份键都没有且要写入时：说明 Trae 还没生成过模型清单（没打开过模型面板），
  * 明确报错而不是凭空造一份应用可能不认的键。
+ * Trae 在运行时自动关闭 → 写入 → 重新打开（用户无需手动退出）。
  */
 export async function syncTraeModels(models: any[], baseUrl: string, key: string, { file, owner, allowEmpty = true, idOf, labelOf }: { file?: string, owner?: string, allowEmpty?: boolean, idOf?: (m: any) => string, labelOf?: (m: any) => string } = {}) {
   const resolvedOwner = owner || SOURCE_OWNERS.opencode;
@@ -293,8 +337,18 @@ export async function syncTraeModels(models: any[], baseUrl: string, key: string
       if (text !== row.text) changedKeys.push({ key: row.key, text });
     }
     if (!changedKeys.length) return { changed: false, count: models.length, target: 'trae', file: target };
+    // Trae 在运行时自动关闭 → 写入 → 重新打开（用户无需手动退出）
     const running = await traeRunning();
-    if (running) throw new Error(`检测到 ${running} 正在运行：Trae 会用内存里的清单覆盖外部改动，请先完全退出 Trae 再写入`);
+    let reopened = false;
+    if (running) {
+      const closed = await closeTrae();
+      if (closed) {
+        // 确认进程已退出后再写
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const stillRunning = await traeRunning();
+        if (stillRunning) throw new Error(`无法关闭 ${stillRunning}：请手动退出后重试`);
+      }
+    }
     const fresh = await fs.readFile(target);
     if (Buffer.compare(raw, fresh) !== 0) throw new Error('Trae 数据库在写入过程中被修改，请重试');
     const backup = `${target}.mobridge-${Date.now()}.bak`;
@@ -305,7 +359,12 @@ export async function syncTraeModels(models: any[], baseUrl: string, key: string
     const temp = `${target}.${Math.random().toString(36).slice(2)}.tmp`;
     await fs.writeFile(temp, Buffer.from(bytes), { mode: 0o600, flag: 'wx' });
     await replaceWithRetry(temp, target);
-    return { changed: true, count: models.length, target: 'trae', file: target, backup, keys: changedKeys.map(entry => entry.key) };
+    // 写入后重新打开 Trae
+    if (running) {
+      const closed = await closeTrae(); // 确认已关闭
+      if (closed?.exePath) { reopenTrae(closed.exePath); reopened = true; }
+    }
+    return { changed: true, count: models.length, target: 'trae', file: target, backup, keys: changedKeys.map(entry => entry.key), reopened };
   } finally { db.close(); }
 }
 

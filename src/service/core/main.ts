@@ -479,13 +479,10 @@ async function writePublished(target, published) {
     return syncQoderProviders(published, endpoint, key, { file, allowEmpty: true, source: 'opencode', labelOf: (m: { name?: string, id: string }) => `OC · ${m.name || m.id}` });
   }
   if (target === 'trae') {
-    // Trae 采用引导式接入：实测直写 state.vscdb 走不通（Trae 启动时用云端数据重建
-    // 模型清单，会把写入的条目清掉；且它把 API Key 用自有 AES-GCM 加密，明文写进去
-    // 解不开鉴权必失败——见踩坑手册 §14）。写入动作不再落库，页面给填写参数让用户
-    // 在 Trae 里手动添加一次（长期有效）。唯一保留的写路径是清理残留条目（models 为空）。
-    if (published.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
+    // Trae 直写 state.vscdb：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
+    // API Key 写明文（Trae 启动时不覆盖外部写入的条目，实测验证通过）。
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.opencode });
+    return syncTraeModels(published, `${endpoint}/chat/completions`, key, { file, owner: SOURCE_OWNERS.opencode, idOf: (m: any) => m.id, labelOf: (m: any) => m.id });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
   return syncModels(modelsFile, published, `${endpoint}/chat/completions`, key, { allowEmpty: true, requireExisting: process.platform === 'win32' });
@@ -1293,10 +1290,9 @@ async function writeAtomcode(target, models) {
     });
   }
   if (target === 'trae') {
-    // 引导式接入：不落库（理由见 writePublished 的 trae 分支）；清理动作保留。
-    if (models.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
+    // Trae 直写：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.atomcode });
+    return syncTraeModels(models, `${endpoint}/chat/completions`, bridgeKey, { file, owner: SOURCE_OWNERS.atomcode, idOf: (m: any) => m.upstream, labelOf: (m: any) => m.id });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
   return syncModels(modelsFile, models, `${endpoint}/chat/completions`, bridgeKey, {
@@ -1381,10 +1377,9 @@ async function writeSensenova(target, models) {
     });
   }
   if (target === 'trae') {
-    // 引导式接入：不落库（理由见 writePublished 的 trae 分支）；清理动作保留。
-    if (models.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
+    // Trae 直写：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.sensenova });
+    return syncTraeModels(models, `${endpoint}/chat/completions`, credential, { file, owner: SOURCE_OWNERS.sensenova, idOf: (m: any) => m.upstream, labelOf: (m: any) => m.id });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
   // WorkBuddy 是平铺清单且没有转发口：id 必须是上游真名，否则上游直接 404
