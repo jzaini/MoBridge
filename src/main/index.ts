@@ -143,6 +143,8 @@ const titleBarColors = (dark: boolean) => ({
 })
 
 const ACTIONS = ['refresh', 'probe', 'probe-stop', 'import', 'remove', 'remove-all', 'system-proxy', 'restart', 'choose-config', 'find-config', 'selection', 'target',
+  // 一键化：检测所有接入线 / 写入所有接出方
+  'probe-all', 'write-all-targets',
   // 本地服务的启停：主进程管子进程，动作名以 service- 开头与服务层动作区分。
   'service-stop', 'service-start',
   // 日日新：与上面同一套动作语义，只是作用于直连上游的那条链路。

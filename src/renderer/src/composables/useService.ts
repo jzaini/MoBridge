@@ -163,6 +163,7 @@ const NO_RETRY = new Set([
   'service-stop', 'service-start', 'choose-config', 'find-config', 'pick-target-path', 'refresh', 'ac-refresh',
   'sn-save-key', 'sn-clear-key', 'sn-save-base', 'sn-reset-base', 'sn-validate', 'sn-probe', 'sn-selection', 'sn-import', 'sn-remove',
   'ac-install', 'ac-login', 'ac-save-gateway', 'ac-reset-gateway', 'ac-selection', 'ac-probe', 'ac-import', 'ac-remove',
+  'probe-all', 'write-all-targets',
   'quit-confirm', 'quit-cancel', 'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key',
 ])
 
@@ -261,6 +262,7 @@ const OP_LABEL: Record<string, string> = {
   'sn-clear-key': '清除 API Key', 'sn-save-base': '保存接口地址', 'sn-reset-base': '恢复默认接口地址',
   'ac-save-gateway': '保存网关地址', 'ac-reset-gateway': '恢复默认网关',
   'inspect-targets': '体检写入目标', settings: '保存设置', 'clear-cache': '清理判定缓存',
+  'probe-all': '检测所有接入模型', 'write-all-targets': '写入所有接出方',
   'pick-target-path': '选择写入位置', 'auto-locate-path': '自动查找写入位置',
 }
 export function opLabel(key?: string | null): string {
