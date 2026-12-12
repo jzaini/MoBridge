@@ -335,15 +335,8 @@ const bootSteps = computed(() => {
       : s.phase === 'ready' ? 'done' : 'pending') as 'pending' | 'active' | 'done' | 'failed',
     detail: failed && idx === Math.max(currentIdx, 0) ? (s.message || '启动失败') : '',
   }))
-  // 兼容旧 status.json（无 bootStep 字段）：保留原两步行为
-  if (currentIdx === -1 && !s.bootStep) {
-    const legacy: Array<{ key: string, label: string, status: 'pending' | 'active' | 'done' | 'failed', detail: string }> = [
-      { key: 'service', label: '启动后台服务与转发口（127.0.0.1:31280 / 31282）', status: failed ? 'failed' : s.phase === 'starting' ? 'active' : 'done', detail: failed ? (s.message || '启动失败') : '' },
-      { key: 'config', label: '加载墨桥本地配置与写入目标', status: failed ? 'pending' : s.phase === 'starting' ? 'active' : 'done', detail: '' },
-    ]
-    for (const st of legacy) if (st.status !== 'active') st.detail = st.detail || statusText(st.status === 'failed' ? 'active' : st.status)
-    return legacy
-  }
+  // 始终显示全部步骤——不再走"旧版两步"兼容分支（用户反馈：先只看到两行，过一会才变多行）。
+  // bootStep 未到时全部标 pending，第一项标 active；到了之后按真实进度推进。
   for (const st of steps) if (st.status !== 'active') st.detail = st.detail || statusText(st.status === 'failed' ? 'active' : st.status)
   return steps
 })
