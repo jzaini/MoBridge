@@ -127,8 +127,6 @@
       <WriteCard v-if="active === 'probe' || state.target === 'trae'" :target-name="targetName()" :write-label="writeLabel" :count="checkedIds.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (state.endpoint || '') + '/chat/completions', keyAction: 'copy-bridge-key', models: checkedIds } : null"
-        :meta="Object.fromEntries((state.models || []).map((m: any) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
 

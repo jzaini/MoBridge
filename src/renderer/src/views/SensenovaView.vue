@@ -143,8 +143,6 @@
       <WriteCard v-if="active === 'select' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (sn.apiBase || '') + '/chat/completions', keyAction: 'copy-sensenova-key', models: selection } : null"
-        :meta="Object.fromEntries((sn.models || []).map((m: any) => [m.upstream, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
 

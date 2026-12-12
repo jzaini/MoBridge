@@ -131,8 +131,6 @@
       <WriteCard v-if="active === 'models' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (ac.endpoint || '') + '/v1/chat/completions', keyAction: 'copy-atomcode-key', models: selection } : null"
-        :meta="Object.fromEntries(models.map((m: AcModel) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
 

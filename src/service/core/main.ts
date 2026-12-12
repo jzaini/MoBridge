@@ -1006,6 +1006,55 @@ async function removeImported() {
   return sync;
 }
 
+// 一键检测所有接入模型：同时触发 OC / AC / SN 三条线的探测。
+async function probeAllLines() {
+  const results: Record<string, unknown> = {};
+  // OC 线
+  try { await ensureRuntime(); results.opencode = await startProbes(null, true, false, { force: true }); }
+  catch (e: any) { results.opencode = { error: e.message }; }
+  // AC 线
+  try { results.atomcode = await startAcProbe(acModels()); }
+  catch (e: any) { results.atomcode = { error: e.message }; }
+  // SN 线
+  try { results.sensenova = await snProbeAction(null); }
+  catch (e: any) { results.sensenova = { error: e.message }; }
+  return results;
+}
+
+// 一键写入所有接出方：把当前各线勾选的模型写入全部可用目标。
+async function writeAllTargets() {
+  return queueConfigWrite(async () => {
+    const summary: Array<Record<string, unknown>> = [];
+    const published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id));
+    const acModelsList = acModels().filter(m => acSelection.includes(m.upstream) && acModelProbe[m.upstream]?.reason !== 'rejected');
+    const snModelsList = snChatModels().filter(m => snSelection.includes(m.upstream));
+    for (const target of ['workbuddy', 'dsh', 'qoder', 'trae'] as const) {
+      const row: Record<string, unknown> = { target };
+      try {
+        if (published.length) {
+          const r = await writePublished(target, published);
+          row.opencode = { changed: r.changed, count: r.count };
+        }
+      } catch (e: any) { row.opencode = { error: e.message }; }
+      try {
+        if (acModelsList.length) {
+          const r = await writeAtomcode(target, acModelsList);
+          row.atomcode = { changed: r.changed, count: r.count };
+        }
+      } catch (e: any) { row.atomcode = { error: e.message }; }
+      try {
+        if (snModelsList.length && snKey) {
+          const r = await writeSensenova(target, snModelsList);
+          row.sensenova = { changed: r.changed, count: r.count };
+        }
+      } catch (e: any) { row.sensenova = { error: e.message }; }
+      summary.push(row);
+    }
+    await refreshTargets();
+    return { ok: true, summary };
+  });
+}
+
 // ── AtomCode ─────────────────────────────────────────────────────────────
 // 与日日新相反：这一路的模型必须经本机转发口出去，所以写入目标是「本机地址 + 本机口令」，
 // 而上游凭据只留在服务进程里。
@@ -1662,6 +1711,7 @@ try {
     probe: async (modelID, reveal, autoImport, opts) => { await ensureRuntime(); return startProbes(modelID, reveal, autoImport, opts) },
     findConfig: async (...args) => { await ensureRuntime(); return findConfig(...args) },
     importModels, removeImported, removeAllWrites, setSystemProxy, setTarget,
+    probeAllLines, writeAllTargets,
     inspectTargets: async () => { await refreshTargets(); return state.targets },
     saveSettings, autoLocatePath, clearCache: clearProbeCache,
     sensenova: {

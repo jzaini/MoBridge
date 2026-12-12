@@ -51,10 +51,18 @@
             @click="active = v.key">{{ v.label }}</NButton>
         </nav>
         <div class="header-right">
-          <NButton size="tiny" quaternary class="remove-all-entry"
-            :disabled="phaseInfo.kind !== 'ok'"
-            title="移除墨桥写入到所有客户端的模型条目：先展示清单，确认后执行（你手写的配置不受影响）"
-            @click="removeAllOpen = true">移除全部</NButton>
+          <div class="quick-actions">
+            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok'" :loading="probingAll"
+              title="一键检测 OpenCode / AtomCode / 日日新 所有接入模型"
+              @click="doProbeAll">检测全部</NButton>
+            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok'" :loading="writingAll"
+              title="把当前勾选的模型写入所有可用接出方（WorkBuddy / DSH / Qoder / Trae）"
+              @click="doWriteAll">写入全部</NButton>
+            <NButton size="tiny" quaternary class="remove-all-entry"
+              :disabled="phaseInfo.kind !== 'ok'"
+              title="移除墨桥写入到所有客户端的模型条目：先展示清单，确认后执行（你手写的配置不受影响）"
+              @click="removeAllOpen = true">移除全部</NButton>
+          </div>
           <dl class="status-cluster" aria-label="当前状态">
             <div class="sc-item">
               <dt>服务</dt>
@@ -270,6 +278,8 @@ try { window.bridge.onOpenSettings(() => { settingsOpen.value = true }) } catch 
 // 停止有确认弹窗（转发口会断，客户端模型连不上）；启动直接执行，无需确认。
 const stopConfirm = ref(false)
 const removeAllOpen = ref(false)
+const probingAll = ref(false)
+const writingAll = ref(false)
 const serviceStopped = computed(() => state.value.phase === 'stopped')
 const serviceStarting = computed(() => state.value.phase === 'starting')
 // 主进程广播的退出中标记（publish() 在 quitting 时带上）：遮罩的开关。
@@ -415,6 +425,31 @@ async function doServiceStop() {
   if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '停止失败' }); return }
   note('本地服务已停止。已写入客户端的配置保留，但转发口不再响应，重新启动后即恢复。', 'ok')
 }
+
+// 一键检测所有接入模型
+async function doProbeAll() {
+  probingAll.value = true
+  try {
+    const envelope = await callAction('probe-all', undefined, 300000)
+    if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '检测失败' }); return }
+    note('三条接入线检测完成', 'ok')
+  } catch (e) { notifyFailure(e, { fallback: '检测失败' }) }
+  finally { probingAll.value = false }
+}
+
+// 一键写入所有接出方
+async function doWriteAll() {
+  writingAll.value = true
+  try {
+    const envelope = await callAction('write-all-targets', undefined, 120000)
+    if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '写入失败' }); return }
+    const summary = (envelope.result as { summary?: Array<Record<string, unknown>> })?.summary || []
+    const okCount = summary.filter((r: any) => !r.opencode?.error && !r.atomcode?.error && !r.sensenova?.error).length
+    note(`已写入 ${okCount} 个接出方`, 'ok')
+    await inspectTargets()
+  } catch (e) { notifyFailure(e, { fallback: '写入失败' }) }
+  finally { writingAll.value = false }
+}
 async function doServiceStart() {
   const envelope = await run('service-start')
   if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '启动失败' }); return }
@@ -442,6 +477,7 @@ async function doServiceStart() {
 .theme-control { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; flex: 0 0 auto; }
 .theme-btn { padding: 3px 10px; border-radius: 6px; }
 .header-right { display: inline-flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.quick-actions { display: inline-flex; align-items: center; gap: 2px; }
 /* 状态簇：不用分组框，只用竖线分隔——顶栏上已经有主题切换那个带框的分段控件，
    再来一个框就太吵了。竖向一律 center 对齐：dt「服务」、状态点、状态词、动作胶囊
    四种高度混排，baseline 对齐会让胶囊看起来"沉"下去（用户已指出不对齐）。 */
