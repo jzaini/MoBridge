@@ -59,8 +59,8 @@
               title="把当前勾选的模型写入所有可用接出方（WorkBuddy / DSH / Qoder / Trae）"
               @click="doWriteAll">写入全部</NButton>
             <NButton size="tiny" quaternary class="remove-all-entry"
-              :disabled="phaseInfo.kind !== 'ok'"
-              title="移除墨桥写入到所有客户端的模型条目：先展示清单，确认后执行（你手写的配置不受影响）"
+              :disabled="phaseInfo.kind !== 'ok' || !ownedCount"
+              :title="ownedCount ? '移除墨桥写入到所有客户端的模型条目：先展示清单，确认后执行' : '当前没有墨桥写入的条目，无需移除'"
               @click="removeAllOpen = true">移除全部</NButton>
           </div>
           <dl class="status-cluster" aria-label="当前状态">
