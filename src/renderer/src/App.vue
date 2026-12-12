@@ -519,7 +519,7 @@ async function doServiceStart() {
    app-region 的区域算法是：drag 的矩形整块生效，只有显式 no-drag 的
    后代才会从中挖洞，所以容器不声明即整块可拖。 */
 .app-header { -webkit-app-region: drag; padding-right: 150px; }
-.app-tab, .theme-control, .notice-root, .svc-toggle, .settings-btn, .status-cluster { -webkit-app-region: no-drag; }
+.app-tab, .theme-control, .notice-root, .svc-toggle, .settings-btn, .status-cluster, .quick-actions { -webkit-app-region: no-drag; }
 
 /* 服务状态即操作：状态词是展示，尾部动作词才是可点的部分。 */
 .svc-toggle {
