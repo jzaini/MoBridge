@@ -52,10 +52,10 @@
         </nav>
         <div class="header-right">
           <div class="quick-actions">
-            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok'" :loading="probingAll"
-              title="一键检测 OpenCode / AtomCode / 日日新 所有接入模型"
+            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok' || probingAll"
+              title="一键检测 OpenCode / AtomCode / 日日新 所有接入模型（三线并行）"
               @click="doProbeAll">检测全部</NButton>
-            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok'" :loading="writingAll"
+            <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok' || probingAll"
               title="把当前勾选的模型写入所有可用接出方（WorkBuddy / DSH / Qoder / Trae）"
               @click="doWriteAll">写入全部</NButton>
             <NButton size="tiny" quaternary class="remove-all-entry"
@@ -115,6 +115,9 @@
       </main>
       <SettingsModal :show="settingsOpen" @close="settingsOpen = false" />
       <RemoveAllPanel :show="removeAllOpen" @close="removeAllOpen = false" />
+      <BatchOpsPanel :show="batchOpen" :mode="batchMode" :busy="batchBusy"
+        :state="state" :batch-write="(state as any).batchWrite ?? null" :write-result="writeResult"
+        @close="batchOpen = false" @run="doWriteAllRun" @stop="doProbeAllStop" />
       <ConfirmModal :show="stopConfirm" title="确认停止本地服务" ok-text="停止服务" danger
         @close="stopConfirm = false" @ok="doServiceStop">
         <p class="stop-note">停止后：<b>127.0.0.1 的转发口不再响应</b>，已写入 WorkBuddy / DSH / 墨坊 的模型会连接失败，直到重新启动服务。</p>
@@ -169,6 +172,7 @@ import OpProgress from './components/OpProgress.vue'
 import NotificationCenter from './components/NotificationCenter.vue'
 import ConfirmModal from './components/ConfirmModal.vue'
 import RemoveAllPanel from './components/RemoveAllPanel.vue'
+import BatchOpsPanel from './components/BatchOpsPanel.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import OpenCodeView from './views/OpenCodeView.vue'
 import AtomCodeView from './views/AtomCodeView.vue'
@@ -278,8 +282,19 @@ try { window.bridge.onOpenSettings(() => { settingsOpen.value = true }) } catch 
 // 停止有确认弹窗（转发口会断，客户端模型连不上）；启动直接执行，无需确认。
 const stopConfirm = ref(false)
 const removeAllOpen = ref(false)
-const probingAll = ref(false)
-const writingAll = ref(false)
+// 批量操作弹窗（检测全部 / 写入全部）：与「移除全部」同款交互——
+// 批量进度不该挤在底部单条进度条里，逐项状态一目了然。
+const batchOpen = ref(false)
+const batchMode = ref<'probe' | 'write'>('probe')
+const batchBusy = ref(false)
+// 批量检测是否在进行中（按钮据此禁用，避免重复触发）
+// 只检查"正在运行"——probeProgress 完成后保留不碍事
+const probingAll = computed(() =>
+  batchBusy.value ||
+  !!(state.value.probe as { running?: boolean } | undefined)?.running
+)
+// 写入完成后保存结果——后端 batchWrite 会清空，弹窗靠这个展示明细
+const writeResult = ref<Array<Record<string, unknown>> | null>(null)
 const serviceStopped = computed(() => state.value.phase === 'stopped')
 const serviceStarting = computed(() => state.value.phase === 'starting')
 // 主进程广播的退出中标记（publish() 在 quitting 时带上）：遮罩的开关。
@@ -419,29 +434,39 @@ async function doServiceStop() {
   note('本地服务已停止。已写入客户端的配置保留，但转发口不再响应，重新启动后即恢复。', 'ok')
 }
 
-// 一键检测所有接入模型
-async function doProbeAll() {
-  probingAll.value = true
-  try {
-    const envelope = await callAction('probe-all', undefined, 300000)
+// 一键检测所有接入模型（三线并行）——打开批量弹窗，实时显示各渠道进度
+function doProbeAll() {
+  batchMode.value = 'probe'
+  batchOpen.value = true
+  batchBusy.value = true
+  run('probe-all', undefined, 300000).then(envelope => {
+    batchBusy.value = false
     if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '检测失败' }); return }
     note('三条接入线检测完成', 'ok')
-  } catch (e) { notifyFailure(e, { fallback: '检测失败' }) }
-  finally { probingAll.value = false }
+  }).catch(e => { batchBusy.value = false; notifyFailure(e, { fallback: '检测失败' }) })
 }
+function doProbeAllStop() { void callAction('probe-stop') }
 
-// 一键写入所有接出方
-async function doWriteAll() {
-  writingAll.value = true
+// 一键写入所有接出方——先开弹窗确认，执行中逐项回报，完成后展示明细
+function doWriteAll() {
+  batchMode.value = 'write'
+  writeResult.value = null
+  batchOpen.value = true
+}
+async function doWriteAllRun() {
+  batchBusy.value = true
   try {
     const envelope = await callAction('write-all-targets', undefined, 120000)
     if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '写入失败' }); return }
     const summary = (envelope.result as { summary?: Array<Record<string, unknown>> })?.summary || []
+    writeResult.value = summary
     const okCount = summary.filter((r: any) => !r.opencode?.error && !r.atomcode?.error && !r.sensenova?.error).length
     note(`已写入 ${okCount} 个接出方`, 'ok')
     await inspectTargets()
+    // 展示 3 秒后自动关闭
+    setTimeout(() => { batchOpen.value = false }, 3000)
   } catch (e) { notifyFailure(e, { fallback: '写入失败' }) }
-  finally { writingAll.value = false }
+  finally { batchBusy.value = false }
 }
 async function doServiceStart() {
   const envelope = await run('service-start')

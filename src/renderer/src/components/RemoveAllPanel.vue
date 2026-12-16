@@ -46,11 +46,12 @@
       </div>
 
       <footer class="ra-foot">
-        <span class="ra-note">执行后不可恢复；执行中会逐组跳过失败项并在上方回报。</span>
-        <NButton size="small" type="error" :loading="busy" :disabled="!!loadError || !report"
+        <span class="ra-note">{{ busy ? '执行中，完成前不能关闭' : (summary ? '已移除全部条目，无需重复操作' : '执行后不可恢复；执行中会逐组跳过失败项并在上方回报。') }}</span>
+        <NButton v-if="!summary" size="small" type="error" :loading="busy" :disabled="!!loadError || !report"
           @click="confirm ? run() : arm()">
           {{ confirm ? '确认移除全部？' : '移除全部' }}
         </NButton>
+        <NButton v-else size="small" quaternary disabled>已全部移除</NButton>
       </footer>
     </div>
   </NModal>

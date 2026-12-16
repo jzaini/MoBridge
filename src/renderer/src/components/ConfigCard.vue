@@ -2,7 +2,7 @@
   <section class="glass config-card" aria-label="接入信息">
     <header class="cc-head">
       <span class="cc-title">接入信息</span>
-      <span class="cc-badge" :class="owned ? 'ok' : 'na'">{{ owned ? '已写入 ' + owned + ' 个' : '未写入' }}</span>
+      <span class="cc-badge" :class="badgeClass">{{ badgeText }}</span>
     </header>
 
     <dl class="cc-facts">
@@ -53,6 +53,8 @@ const props = defineProps<{
   route: string
   rows: InfoRow[]
   inspection?: TargetInspection
+  /** 检测为可用的模型数（区别于已写入客户端的条目数）。 */
+  availableCount?: number
 }>()
 
 const ROUTE_LABEL: Record<string, string> = { opencode: 'OpenCode', atomcode: 'AtomCode', sensenova: '日日新' }
@@ -60,6 +62,17 @@ const ROUTE_LABEL: Record<string, string> = { opencode: 'OpenCode', atomcode: 'A
 /** 本线独占的条数。老配置认不出归属时 sources 缺这项，退回总数以免凭空说"未写入"。 */
 const mine = computed(() => props.inspection?.sources?.[props.route] || null)
 const owned = computed(() => mine.value?.count ?? props.inspection?.owned ?? 0)
+/** 检测完成但还没写入客户端：徽章显示"已检测 N 个 · 待写入"，不让人以为没接入。 */
+const badgeText = computed(() => {
+  if (owned.value > 0) return `已写入 ${owned.value} 个`
+  if ((props.availableCount ?? 0) > 0) return `已检测 ${props.availableCount} 个 · 待写入`
+  return '未接入'
+})
+const badgeClass = computed(() => {
+  if (owned.value > 0) return 'ok'
+  if ((props.availableCount ?? 0) > 0) return 'warn'
+  return 'na'
+})
 /** 同目标里其它接入线留下的条目：不是我们的，但铺在用户眼皮底下，不说明白会以为写重了。 */
 const others = computed(() => {
   const sources = props.inspection?.sources
@@ -83,6 +96,7 @@ const restCount = computed(() => Math.max(0, ids.value.length - shown.value.leng
 .cc-title { font-size: 11px; font-weight: 650; letter-spacing: .04em; color: var(--muted); text-transform: uppercase; }
 .cc-badge { font-size: 11px; font-weight: 650; color: var(--accent-text); }
 .cc-badge.ok { color: var(--success-text); }
+.cc-badge.warn { color: var(--warning-text); }
 .cc-badge.na { color: var(--disabled-text); }
 
 .cc-facts { margin: 0; display: grid; gap: 4px; }

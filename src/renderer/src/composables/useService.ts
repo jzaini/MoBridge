@@ -342,8 +342,9 @@ export const currentOp = computed<OpInfo | null>(() => {
     return { label: '检测模型', detail, ratio: total ? Math.min(1, done / total) : undefined }
   }
   if (pendingLocal.value) {
-    // SN/AC 逐模型检测也推实时进度(state 里 probeProgress),浮层与 OC 同款显示「N/M · 并行 N」
     const name = pendingLocal.value
+    // 批量检测/写入的进度由 BatchOpsPanel 弹窗逐项展示，底部进度条不再重复显示。
+    if (name === 'probe-all' || name === 'write-all-targets') return null
     const prog = name === 'sn-probe' || name === 'sn-validate'
       ? (s.sensenova as { probeProgress?: { done: number, total: number, concurrency: number } | null } | undefined)?.probeProgress
       : name === 'ac-probe'
