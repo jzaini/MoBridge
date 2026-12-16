@@ -48,7 +48,11 @@ test('saved 优先于环境变量，环境变量优于默认目录', () => {
   assert.deepEqual(mofangCandidates({ env, home, savedFile: 'D:\\custom\\config.json' }),
     [path.resolve('D:\\custom\\config.json')]);
   assert.deepEqual(mofangCandidates({ env, home }), [path.join(path.resolve('C:\\env-mofang'), 'config.json')]);
-  assert.equal(mofangCandidates({ env: {}, home }).length, 2, '未指定时保留新旧两个候选');
+  assert.deepEqual(mofangCandidates({ env: {}, home }), [
+    path.join(home, '.moforge', 'config.json'),
+    path.join(home, '.mofang', 'config.json'),
+    path.join(home, '.ai-coding-tool', 'config.json'),
+  ], '未指定时现名 .moforge 优先，旧名 .mofang 兼容回退，更早的 .ai-coding-tool 最后');
 });
 
 test('resolveMofangConfig：手动指定后不再回落到其它目录', async () => {

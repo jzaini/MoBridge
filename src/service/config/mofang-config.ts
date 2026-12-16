@@ -14,15 +14,17 @@ const PROVIDER_NAMESPACE = `${KERNEL_OWNER.mobridge}-`;
 const PROVIDER_NAME = '墨桥 · OpenCode';
 const PROVIDER_DESCRIPTION = '墨桥本机转发（127.0.0.1）；关闭墨桥后此 provider 不可用。';
 
-// 墨坊自己的数据目录规则：新的 ~/.mofang 优先，新目录不存在而旧的 ~/.ai-coding-tool
-// 存在时继续沿用旧目录（老用户不丢会话与设置）。这里必须和它保持同一套判断，
-// 否则我们会把 provider 写进一个应用根本不读的目录里。
+// 墨坊自己的数据目录规则（与 moforge core 的 data-dir.ts 同口径）：
+//   现名 ~/.moforge（真正持有数据的目录）优先；
+//   旧名 ~/.mofang（兼容回退，目录还在就用它）次之；
+//   更早的 ~/.ai-coding-tool 最后。
+// 墨坊改名 mofang → moforge 后墨桥漏了现名目录，导致永远检测不到（用户实锤）。
 export function locateMofangHome(options: { env?: Record<string, string | undefined>; home?: string; savedFile?: string | null } = {}) {
   const { env = process.env, home = os.homedir(), savedFile } = options;
   if (savedFile?.trim()) return path.dirname(path.resolve(savedFile.trim()));
   const configured = env.MOFANG_HOME?.trim();
   if (configured) return path.resolve(configured);
-  return path.join(home, '.mofang');
+  return path.join(home, '.moforge');
 }
 
 export function mofangCandidates(options: { env?: Record<string, string | undefined>; home?: string; savedFile?: string | null } = {}) {
@@ -31,7 +33,12 @@ export function mofangCandidates(options: { env?: Record<string, string | undefi
   if (savedFile?.trim()) return [path.resolve(savedFile.trim())];
   const configured = env.MOFANG_HOME?.trim();
   if (configured) return [path.join(path.resolve(configured), 'config.json')];
-  return [path.join(home, '.mofang', 'config.json'), path.join(home, '.ai-coding-tool', 'config.json')];
+  // 现名 .moforge 优先（真正持有数据），旧名 .mofang 兼容回退，更早的 .ai-coding-tool 最后。
+  return [
+    path.join(home, '.moforge', 'config.json'),
+    path.join(home, '.mofang', 'config.json'),
+    path.join(home, '.ai-coding-tool', 'config.json'),
+  ];
 }
 
 // 返回真正存在的配置文件；两个都不存在时返回首选路径（供 UI 说明「还没生成」）。
@@ -133,7 +140,7 @@ export async function syncMofangProvider(models: any[], endpoint: string, key: s
   });
   if (old === null) {
     if (!models.length && allowEmpty) return { changed: false, count: 0, target: 'mofang', file: target };
-    throw new Error('未找到墨坊配置文件；请先启动一次墨坊（~/.mofang/config.json）');
+    throw new Error('未找到墨坊配置文件；请先启动一次墨坊（~/.moforge/config.json，或旧名 ~/.mofang/）');
   }
   if (!models.length && !allowEmpty) throw new Error('模型清单为空，已保留墨坊现有配置');
   let document;
