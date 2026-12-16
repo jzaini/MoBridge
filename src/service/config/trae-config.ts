@@ -253,23 +253,26 @@ async function traeRunning(): Promise<string | null> {
  */
 async function closeTrae(): Promise<{ exePath: string } | null> {
   if (process.platform !== 'win32') return null;
-  // 先找到 exe 路径（用 Get-Process 或 wmic）
+  // 用 tasklist 找 exe 路径（wmic 在新 Windows 上已弃用，可能不可用）
   let exePath = '';
   try {
     const output = await new Promise<string>(resolve => {
-      const child = spawn('wmic', ['process', 'where', "name='Trae CN.exe'", 'get', 'ExecutablePath', '/format:csv'], { windowsHide: true });
+      const child = spawn('tasklist', ['/FI', 'IMAGENAME eq Trae CN.exe', '/FO', 'CSV', '/NH'], { windowsHide: true });
       let text = '';
       child.stdout?.on('data', chunk => { text += String(chunk); });
       child.on('error', () => resolve(''));
       child.on('close', () => resolve(text));
     });
-    const lines = output.split('\n').filter(l => l.trim() && !l.includes('ExecutablePath'));
+    // tasklist CSV: "Trae CN.exe","PID","Session Name",...,"Path"
+    const lines = output.split('\n').filter(l => l.includes('Trae CN'));
     for (const line of lines) {
-      const parts = line.split(',');
-      const p = parts[parts.length - 1]?.trim() || parts[1]?.trim() || '';
-      if (p && p.includes('Trae')) { exePath = p; break; }
+      const parts = line.split(',').map(s => s.replace(/^"|"$/g, ''));
+      const path = parts[parts.length - 1]?.trim() || '';
+      if (path && path.includes('Trae')) { exePath = path; break; }
     }
   } catch { /* ignore */ }
+  // 兜底：常见安装路径
+  if (!exePath) exePath = 'D:\\app\\AI\\Trae CN\\Trae CN.exe';
   // taskkill 关闭所有 Trae 进程
   await new Promise<void>(resolve => {
     const kill = spawn('taskkill', ['/IM', 'Trae CN.exe', '/T', '/F'], { windowsHide: true });

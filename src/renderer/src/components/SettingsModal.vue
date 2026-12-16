@@ -508,7 +508,7 @@ const PATH_TARGETS: TargetKey[] = ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae'
 const PATH_HINT: Record<TargetKey, string> = {
   workbuddy: 'WorkBuddy 的模型清单 models.json。默认在 ~/.workbuddy/；「自动查找」只扫常见位置，放得偏就用「更改…」。',
   dsh: 'DSH 的数据目录（下面应有 profiles/），不是某一个文件。默认 ~/.dsh。',
-  mofang: '墨坊的 config.json（providers 数组在这份文件里）。默认 ~/.mofang/，老版本在 ~/.ai-coding-tool/。',
+  mofang: '墨坊的 config.json（providers 数组在这份文件里）。默认 ~/.moforge/（旧名 ~/.mofang/ 兼容回退，更早 ~/.ai-coding-tool/）。',
   qoder: 'Qoder 的 settings.json（BYOK 自定义模型 providers 在这份文件里）。默认 ~/.qoder-cn/（国际版 ~/.qoder/）。',
   trae: 'Trae 的 state.vscdb（SQLite 数据库，模型清单在其中）。默认 %APPDATA%/Trae CN/。写入前需完全退出 Trae。',
 }

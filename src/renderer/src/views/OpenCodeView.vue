@@ -105,7 +105,7 @@
     <div class="plan-aside">
       <!-- 配置信息在最上面：选模型时想确认"现在客户端里是什么配置"，
            一眼就能看到，不用翻弹窗。 -->
-      <ConfigCard route="opencode" :rows="infoRows" :inspection="inspection" />
+      <ConfigCard route="opencode" :rows="infoRows" :inspection="inspection" :available-count="(st.availableModels || []).length" />
 
       <TargetCard :target="st.target || 'workbuddy'" :path="targetPath()"
         :summary="summary" :inspection="inspection" :busy="busy"
@@ -127,6 +127,8 @@
       <WriteCard v-if="active === 'probe' || state.target === 'trae'" :target-name="targetName()" :write-label="writeLabel" :count="checkedIds.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
+        :guide="state.target === 'trae' ? { address: (state.endpoint || '') + '/chat/completions', keyAction: 'copy-bridge-key', models: checkedIds } : null"
+        :meta="Object.fromEntries((state.models || []).map((m: any) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
 

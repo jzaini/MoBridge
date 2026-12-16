@@ -129,10 +129,13 @@ if (previous.sensenova?.validated === true && previous.sensenova?.keyMask === sn
   snValidation = previous.sensenova.validation ?? null;
 let snProbeResults = {};
 let snLastWrite: { time: string, target: string, count: number, changed: boolean } | null = null;
+// 探测进度（probe-all 弹窗用）：存模块级变量，snSnapshot() 带上它
+let snProbeProgress: { done: number, total: number, concurrency: number } | null = null;
 const snSnapshot = () => ({
   keyPresent: !!snKey, keyMask: snMaskKey(snKey),
   validated: snValidation?.ok === true, validation: snValidation,
   models: snModels(), probeResults: snProbeResults, selection: snSelection,
+  probeProgress: snProbeProgress,
   apiBase: snBase.apiBase, apiBaseCustom: snBase.custom, apiBaseDefault: SN_API_BASE,
   probeModel: SN_PROBE_MODEL, contextUnknown: SN_CONTEXT_UNKNOWN,
   keysUrl: SN_KEYS_URL, docsUrl: SN_DOCS_URL, write: snLastWrite,
@@ -156,6 +159,9 @@ if (acSelection === null) acSelection = acModels().map(model => model.upstream);
 const AC_PROBE_TTL_MS = 30 * 60 * 1000;
 let acModelProbe: Record<string, { ok: boolean, reason: 'ok' | 'rejected' | 'inconclusive', detail: string | null }> = {};
 let acProbedAt = 0;
+// 探测进度（probe-all 弹窗用）：存模块级变量，acSnapshot() 带上它，
+// 避免 acRefreshCatalog 等内部 update({ atomcode: acSnapshot() }) 把它覆盖成 null
+let acProbeProgress: { done: number, total: number, concurrency: number } | null = null;
 const acSnapshot = () => ({
   installed: acFound.installed, version: acFound.version, binary: acFound.path,
   loggedIn: !!acToken(),
@@ -163,6 +169,7 @@ const acSnapshot = () => ({
   models: acModels().map(model => ({ id: model.id, upstream: model.upstream, name: model.name, context: model.context, images: model.images, levels: model.levels })),
   selection: acSelection,
   probe: acModelProbe,
+  probeProgress: acProbeProgress,
   catalogSource: acCatalog.source, plan: acCatalog.plan,
   fetchedAt: acCatalog.fetchedAt, catalogError: acCatalog.error, planAPI: AC_PLAN_API,
   gateway: acGateway.gateway, gatewayCustom: acGateway.custom,
@@ -479,10 +486,12 @@ async function writePublished(target, published) {
     return syncQoderProviders(published, endpoint, key, { file, allowEmpty: true, source: 'opencode', labelOf: (m: { name?: string, id: string }) => `OC · ${m.name || m.id}` });
   }
   if (target === 'trae') {
-    // Trae 直写 state.vscdb：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
-    // API Key 写明文（Trae 启动时不覆盖外部写入的条目，实测验证通过）。
+    // Trae 引导式接入：Trae 用自有 AES-GCM 加密 API Key，墨桥直写 DB 的条目
+    // 界面看不到（受控实验实锤：手动添加的条目 ak 84 字符加密，墨桥写的 64 字符明文）。
+    // 改为引导用户在 Trae UI 手动添加一次（长期有效）。清理动作保留。
+    if (published.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels(published, `${endpoint}/chat/completions`, key, { file, owner: SOURCE_OWNERS.opencode, idOf: (m: any) => m.id, labelOf: (m: any) => m.id });
+    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.opencode });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
   return syncModels(modelsFile, published, `${endpoint}/chat/completions`, key, { allowEmpty: true, requireExisting: process.platform === 'win32' });
@@ -1006,19 +1015,68 @@ async function removeImported() {
   return sync;
 }
 
-// 一键检测所有接入模型：同时触发 OC / AC / SN 三条线的探测。
+// 一键检测所有接入模型：三条线**并行**，每条线先重新获取模型列表，再逐个检测可用性。
+// 串行的话 OC 探测（11 个模型，每个几秒到几十秒）跑完才轮到 AC/SN——用户只看到 OC 在跑，
+// 以为其他线没检测（用户实锤）。并行后三线同时推进，各线进度在各自状态里。
 async function probeAllLines() {
-  const results: Record<string, unknown> = {};
-  // OC 线
-  try { await ensureRuntime(); results.opencode = await startProbes(null, true, false, { force: true }); }
-  catch (e: any) { results.opencode = { error: e.message }; }
-  // AC 线
-  try { results.atomcode = await startAcProbe(acModels()); }
-  catch (e: any) { results.atomcode = { error: e.message }; }
-  // SN 线
-  try { results.sensenova = await snProbeAction(null); }
-  catch (e: any) { results.sensenova = { error: e.message }; }
-  return results;
+  const [opencode, atomcode, sensenova] = await Promise.all([
+    // OC 线：重新读取目录 → 逐个探测（startProbes 启动后返回，需等 probeTask 真正完成）
+    (async () => {
+      try {
+        await ensureRuntime();
+        await readModels();
+        startProbes(null, true, false, { force: true });
+        // startProbes 启动探测后立即返回，必须等 probeTask 完成才算 OC 线结束
+        await probeTask;
+        return { started: true };
+      } catch (e: any) { return { error: e.message }; }
+    })(),
+    // AC 线：重新读取目录 → 逐个探测（进度推 atomcode.probeProgress，完成后保留）
+    (async () => {
+      try {
+        await acRefreshCatalog(true);
+        // acRefreshCatalog 内部会 update({ atomcode: acSnapshot() }) 覆盖 probeProgress，
+        // 所以设进度必须在它之后、startAcProbe 之前
+        const modelsList = acModels();
+        acProbeProgress = { done: 0, total: modelsList.length, concurrency: probeConcurrency() };
+        update({ atomcode: acSnapshot() });
+        const result = await startAcProbe(modelsList, (done, total) => { acProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ atomcode: acSnapshot() }); });
+        // startAcProbe 返回结果但没写入 acModelProbe——必须手动存，否则 AC 页面永远显示"未检测"
+        if (result && typeof result === 'object' && !('error' in result)) {
+          acModelProbe = { ...acModelProbe, ...result };
+          acProbedAt = Date.now();
+        }
+        // 完成后保留进度（done === total），弹窗据此显示「完成」而非丢失
+        acProbeProgress = { done: modelsList.length, total: modelsList.length, concurrency: probeConcurrency() };
+        update({ atomcode: acSnapshot() });
+        return result;
+      } catch (e: any) {
+        acProbeProgress = null;
+        update({ atomcode: acSnapshot() });
+        return { error: e.message };
+      }
+    })(),
+    // SN 线：逐个探测（内部处理密钥与目录）
+    (async () => {
+      try {
+        // snProbeAction 内部会 update({ sensenova: snSnapshot() }) 覆盖 probeProgress，
+        // 所以先跑 snProbeAction，再在末尾保留进度
+        const result = await snProbeAction(null);
+        // snProbeAction 末尾已设 probeProgress（done === total），这里再确认一次
+        const snTotal = snModels().length;
+        snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
+        update({ sensenova: snSnapshot() });
+        return result;
+      } catch (e: any) {
+        snProbeProgress = null;
+        update({ sensenova: snSnapshot() });
+        return { error: e.message };
+      }
+    })(),
+  ]);
+  // 完成后显式推送各线状态——各页面据此刷新模型列表与检测结果
+  update({ atomcode: acSnapshot(), sensenova: snSnapshot() });
+  return { opencode, atomcode, sensenova };
 }
 
 // 一键写入所有接出方：把当前各线勾选的模型写入全部可用目标。
@@ -1028,7 +1086,7 @@ async function writeAllTargets() {
     const published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id));
     const acModelsList = acModels().filter(m => acSelection.includes(m.upstream) && acModelProbe[m.upstream]?.reason !== 'rejected');
     const snModelsList = snChatModels().filter(m => snSelection.includes(m.upstream));
-    for (const target of ['workbuddy', 'dsh', 'qoder', 'trae'] as const) {
+    for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae'] as const) {
       const row: Record<string, unknown> = { target };
       try {
         if (published.length) {
@@ -1049,7 +1107,10 @@ async function writeAllTargets() {
         }
       } catch (e: any) { row.sensenova = { error: e.message }; }
       summary.push(row);
+      // 逐项推送进度：弹窗按「目标 × 渠道」实时回报，不用等全部写完才知道写到哪了。
+      update({ batchWrite: { running: true, done: summary.length, total: 5, summary: [...summary] } });
     }
+    update({ batchWrite: null });
     await refreshTargets();
     return { ok: true, summary };
   });
@@ -1339,9 +1400,10 @@ async function writeAtomcode(target, models) {
     });
   }
   if (target === 'trae') {
-    // Trae 直写：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
+    // Trae 引导式接入：ak 加密问题导致直写条目界面不可见，改为引导手动添加。
+    if (models.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels(models, `${endpoint}/chat/completions`, bridgeKey, { file, owner: SOURCE_OWNERS.atomcode, idOf: (m: any) => m.upstream, labelOf: (m: any) => m.id });
+    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.atomcode });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
   return syncModels(modelsFile, models, `${endpoint}/chat/completions`, bridgeKey, {
@@ -1426,9 +1488,10 @@ async function writeSensenova(target, models) {
     });
   }
   if (target === 'trae') {
-    // Trae 直写：关闭 Trae → 写入 → 重开（syncTraeModels 内部自动处理）。
+    // Trae 引导式接入：ak 加密问题导致直写条目界面不可见，改为引导手动添加。
+    if (models.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
     const { file } = await resolveTraeState(traeOptions());
-    return syncTraeModels(models, `${endpoint}/chat/completions`, credential, { file, owner: SOURCE_OWNERS.sensenova, idOf: (m: any) => m.upstream, labelOf: (m: any) => m.id });
+    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.sensenova });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
   // WorkBuddy 是平铺清单且没有转发口：id 必须是上游真名，否则上游直接 404
@@ -1467,8 +1530,11 @@ async function snValidateAction() {
   snValidation = { ...result, time: new Date().toISOString() };
   // 鉴权通过就把每个模型都真跑一遍：账号能连不等于每个模型都可用。
   try {
-    if (result.ok) { probeStop.sn = false; snProbeResults = await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => update({ sensenova: { ...snSnapshot(), probeProgress: { done, total, concurrency: probeConcurrency() } } }) }); }
-  } finally { activeProbeScopes.delete(scope); update({ sensenova: { ...snSnapshot(), probeProgress: null } }); }
+    if (result.ok) { probeStop.sn = false; const snTotal = snModels().length; snProbeResults = await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }); snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); }
+  } finally { activeProbeScopes.delete(scope); }
+  // snSnapshot() 现在含 probeProgress，末尾 update 不再丢失
+  const snTotal = snModels().length;
+  snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
   update({ sensenova: snSnapshot() });
   return { ...result, available: Object.values(snProbeResults).filter((item: any) => item?.ok === true).length };
 }
@@ -1478,8 +1544,11 @@ async function snProbeAction(only) {
   const scope = beginProbeScope();
   try {
     probeStop.sn = false;
-    snProbeResults = { ...snProbeResults, ...await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, only: ids, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => update({ sensenova: { ...snSnapshot(), probeProgress: { done, total, concurrency: probeConcurrency() } } }) }) };
-  } finally { activeProbeScopes.delete(scope); update({ sensenova: { ...snSnapshot(), probeProgress: null } }); }
+    snProbeResults = { ...snProbeResults, ...await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, only: ids, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }) };
+  } finally { activeProbeScopes.delete(scope); }
+  // snSnapshot() 现在含 probeProgress，末尾 update 不再丢失
+  const snTotal = snModels().length;
+  snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
   update({ sensenova: snSnapshot() });
   return { available: Object.values(snProbeResults).filter((item: any) => item?.ok === true).length };
 }
@@ -1759,7 +1828,7 @@ try {
           ? acModels().filter(model => ids.includes(model.upstream) || ids.includes(model.id))
           : acModels();
         if (!wanted.length) return acSnapshot();
-        const r = await startAcProbe(wanted, (done, total) => update({ atomcode: { ...acSnapshot(), probeProgress: { done, total, concurrency: probeConcurrency() } } }));
+        const r = await startAcProbe(wanted, (done, total) => { acProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ atomcode: acSnapshot() }); });
         acModelProbe = { ...acModelProbe, ...r };
         if (Object.keys(r).length) acProbedAt = Date.now();
         update({ atomcode: acSnapshot() });
