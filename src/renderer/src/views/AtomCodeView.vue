@@ -131,7 +131,7 @@
       <WriteCard v-if="active === 'models' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (ac.endpoint || '') + '/v1/chat/completions', keyAction: 'copy-atomcode-key', models: selection } : null"
+        :guide="state.target === 'trae' ? { address: (ac.endpoint || '') + '/v1/chat/completions', keyAction: 'copy-atomcode-key', models: models.map((m: AcModel) => m.id) } : null"
         :meta="Object.fromEntries(models.map((m: AcModel) => [m.id, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
@@ -266,13 +266,17 @@ const infoRows = computed<InfoRow[]>(() => {
     { label: 'AtomCode 转发口', value: a.endpoint || '未启动', mono: true, kind: a.endpoint ? undefined : 'na' },
   ]
 })
-const canWrite = computed(() => loggedIn.value && selection.value.length > 0 && inspection.value?.available !== false && !controlsBusy())
+/** 勾选中检测通过的数量：写入门禁只看勾选的，不是全量。 */
+const selectedUsable = computed(() => selection.value.filter(id => ac.value.probe?.[id]?.ok === true).length)
+const canWrite = computed(() => loggedIn.value && selection.value.length > 0 && inspection.value?.available !== false && !controlsBusy() && selectedUsable.value > 0)
 const canRemove = computed(() => owned.value > 0 && !controlsBusy())
 const writeReason = computed(() => {
   if (controlsBusy()) return '有操作正在进行，请稍候（进度见窗口底部）。'
   if (!installed.value) return '本机还没有 AtomCode，先在第 1 步安装。'
   if (!loggedIn.value) return '尚未登录 AtomCode，登录后才能取到免费模型。'
   if (inspection.value?.available === false) return '尚未定位写入目标的配置文件；' + (inspection.value?.note || '请先启动一次对应客户端。')
+  // 四条线统一门禁：勾选的模型必须检测通过（ok）才允许写入。
+  if (selection.value.length > 0 && selectedUsable.value === 0) return '勾选的模型尚未检测或检测未通过，请先检测后再写入。'
   return '还没有勾选任何模型：先在第 2 步勾选要写入的模型。'
 })
 const removeReason = computed(() => (controlsBusy() ? '有操作正在进行，请稍候（进度见窗口底部）。' : '本页还没有在这个目标里写入过条目，无需移除。'))
@@ -541,8 +545,13 @@ async function doWrite() {
   try {
     const envelope = await run('ac-import', undefined, 150000)
     if (!envelope.ok) throw new Error(envelope.error || '写入失败')
-    const result = (envelope.result || {}) as { changed?: boolean, count?: number, blocked?: number }
-    const blockedNote = result.blocked ? `另有 ${result.blocked} 个被上游拒绝的模型未写入。` : ''
+    const result = (envelope.result || {}) as { changed?: boolean, count?: number, blocked?: number, message?: string }
+    // 全部被门禁拦下：如实报失败，不显示成「配置已是最新」。
+    if (result.message && result.blocked && !result.count) {
+      acNote(result.message, 'error', { stream: 'ac-import' })
+      return
+    }
+    const blockedNote = result.blocked ? `另有 ${result.blocked} 个模型未检测通过，未写入。` : ''
     acNote(result.changed === false
       ? `${targetName.value} 配置已是最新，共 ${result.count ?? 0} 个 AtomCode 模型。${blockedNote}`
       : `写入完成：${result.count ?? 0} 个模型已写入 ${targetName.value}。${blockedNote}`, 'ok')

@@ -143,7 +143,7 @@
       <WriteCard v-if="active === 'select' || state.target === 'trae'" :target-name="targetName" :write-label="writeLabel" :count="selection.length"
         :write-disabled="busy || !canWrite" :write-reason="writeReason"
         :remove-disabled="busy || !canRemove" :remove-reason="removeReason" :preview="previewNames"
-        :guide="state.target === 'trae' ? { address: (sn.apiBase || '') + '/chat/completions', keyAction: 'copy-sensenova-key', models: selection } : null"
+        :guide="state.target === 'trae' ? { address: (sn.apiBase || '') + '/chat/completions', keyAction: 'copy-sensenova-key', models: (sn.models || []).map((m: any) => m.id) } : null"
         :meta="Object.fromEntries((sn.models || []).map((m: any) => [m.upstream, { context: m.context ?? null, images: m.images === true, levels: m.levels || [] }]))"
         @write="writeConfirm = true" @remove="removeConfirm = true" />
     </div>
@@ -272,12 +272,15 @@ const infoRows = computed<InfoRow[]>(() => {
     { label: '模型清单', value: models.value.length ? models.value.length + ' 个 · 当前可用 ' + availableCount.value : '尚未读取', kind: models.value.length ? undefined : 'na' },
   ]
 })
-const canWrite = computed(() => keyPresent.value && selection.value.length > 0 && inspection.value?.available !== false && !controlsBusy())
+/** 勾选中检测通过的数量：写入门禁只看勾选的，不是全量。 */
+const selectedUsable = computed(() => selection.value.filter(id => probeResults.value[id]?.ok === true).length)
+const canWrite = computed(() => keyPresent.value && selection.value.length > 0 && inspection.value?.available !== false && !controlsBusy() && selectedUsable.value > 0)
 const canRemove = computed(() => owned.value > 0 && !controlsBusy())
 const writeReason = computed(() => {
   if (controlsBusy()) return '有操作正在进行，请稍候（进度见窗口底部）。'
   if (!keyPresent.value) return '还没有保存 API Key，先在第 1 步填一个。'
   if (inspection.value?.available === false) return '尚未定位写入目标的配置文件；' + (inspection.value?.note || '请先启动一次对应客户端。')
+  if (selection.value.length > 0 && selectedUsable.value === 0) return '勾选的模型尚未检测或检测未通过，请先检测后再写入。'
   return '还没有勾选任何模型：先在第 2 步勾选可用模型。'
 })
 const removeReason = computed(() => (controlsBusy() ? '有操作正在进行，请稍候（进度见窗口底部）。' : '本页还没有在这个目标里写入过条目，无需移除。'))
@@ -528,11 +531,16 @@ async function doWrite() {
   try {
     const envelope = await run('sn-import', undefined, 150000)
     if (!envelope.ok) throw new Error(envelope.error || '写入失败')
-    const result = (envelope.result || {}) as { changed?: boolean, count?: number }
+    const result = (envelope.result || {}) as { changed?: boolean, count?: number, blocked?: number, message?: string }
+    // 门禁拦下（blocked）必须如实报失败，不能当「配置已是最新」——失败可解释。
+    if (result.blocked) {
+      snNote(result.message || `勾选的 ${result.blocked} 个模型检测均未通过，请重新检测后再写入。`, 'error', { stream: 'sn-import' })
+      return
+    }
     snNote(result.changed === false
       ? `${targetName.value} 配置已是最新，共 ${result.count ?? 0} 个日日新模型。`
       : `写入完成：${result.count ?? 0} 个模型已写入 ${targetName.value}。`, 'ok')
-      if (targetName.value === 'Qoder') snNote('Qoder 会稍后加载新配置：若模型未立即显示，请重启 Qoder 后查看。', 'ok', { stream: 'sn-import' })
+    if (targetName.value === 'Qoder') snNote('Qoder 会稍后加载新配置：若模型未立即显示，请重启 Qoder 后查看。', 'ok', { stream: 'sn-import' })
     await inspectTargets()
   } catch (error) {
     snFailure(error)
