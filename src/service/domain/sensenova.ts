@@ -1,9 +1,75 @@
-import { chatModels, DEFAULT_PROBE_MODEL, normalizeBase, type SensenovaModel } from '../config/sensenova.ts';
+import { chatModels, DEFAULT_PROBE_MODEL, normalizeBase, allModels as staticModels, type SensenovaModel } from '../config/sensenova.ts';
 import { runWithConcurrency } from './pool.ts';
 
 // 日日新的可用性判定：发一个极小的真实请求，量它本身的往返耗时。
 // 这里不做工具调用、不做信封——上游原生 OpenAI 兼容，客户端拿到的就是直连上游的地址。
 const PROBE_TIMEOUT = 20000;
+
+// ── 动态模型清单 ──────────────────────────────────────────────────────────
+// 商汤 SenseNova 提供 GET /v1/models（OpenAI 兼容），返回当前账号可用的模型列表。
+// 不再硬编码——官方调整模型时墨桥自动同步，不用每次手改代码。
+// 硬编码清单降级为元数据补充：API 不提供 caps/note 等富信息字段。
+
+export interface ApiModelInfo {
+  id: string;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  context_length?: number;
+  businesses?: string[];
+}
+
+/** 调 GET /v1/models 拉取当前可用模型。失败返回 null（调用方降级到静态清单）。 */
+export async function fetchModels(
+  key: string,
+  { baseUrl, timeoutMs = 15000, signal = null, fetchImpl = globalThis.fetch }: { baseUrl?: string, timeoutMs?: number, signal?: AbortSignal | null, fetchImpl?: typeof fetch } = {},
+): Promise<ApiModelInfo[] | null> {
+  const base = normalizeBase(baseUrl ?? '');
+  try {
+    const res = await fetchImpl(`${base}/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const body = await res.json() as { data?: ApiModelInfo[] };
+    if (!Array.isArray(body.data)) return null;
+    return body.data.filter(m => typeof m.id === 'string' && m.id);
+  } catch {
+    return null;
+  }
+}
+
+/** 把 API 返回的模型信息合并到静态元数据上。
+ *  - API 返回的模型：用静态清单的富信息（caps/note/kind），没有则按 API 字段推断。
+ *  - 静态清单有但 API 没返回的模型：过滤掉（上游已下线）。
+ *  - 静态清单没有的 API 模型：按 API 字段推断基础信息，仍纳入清单。 */
+export function mergeModels(apiModels: ApiModelInfo[]): SensenovaModel[] {
+  const staticById = new Map(staticModels().map(m => [m.upstream, m]));
+  const result: SensenovaModel[] = [];
+  for (const api of apiModels) {
+    const static_ = staticById.get(api.id);
+    if (static_) {
+      // 已有元数据：直接用（upstream/name/context/caps/note 都齐了）
+      result.push({ ...static_, chatProbe: static_.kind === 'chat' });
+      continue;
+    }
+    // API 有但静态清单没有：按 API 字段推断
+    const outputIsImage = api.output_modalities?.includes('image') ?? false;
+    const inputHasImage = api.input_modalities?.includes('image') ?? false;
+    const kind = outputIsImage ? 'image' as const : 'chat' as const;
+    result.push({
+      id: `SN · ${api.id}`,
+      upstream: api.id,
+      name: api.id,
+      kind,
+      context: api.context_length ?? null,
+      images: inputHasImage || outputIsImage,
+      caps: outputIsImage ? ['图像生成'] : inputHasImage ? ['多模态'] : ['对话'],
+      note: api.businesses?.length ? `${api.businesses.join(' / ')}` : '',
+      chatProbe: kind === 'chat',
+    });
+  }
+  return result;
+}
 
 export interface SensenovaProbeResult {
   model: string;

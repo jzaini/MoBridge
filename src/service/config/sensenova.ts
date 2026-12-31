@@ -3,11 +3,12 @@ import path from 'node:path';
 
 // 日日新（SenseNova）接入的静态事实。
 //
-// 官方**没有** /v1/models 这类动态目录接口，可用模型以文档「模型总览」的表格形式给出。
-// 所以这里的清单是人工核对过的官方文档快照 —— 不假装它是实时拉取的。
+// 上游提供 GET /v1/models（OpenAI 兼容），动态拉取当前可用模型。
+// 这里的静态清单降级为元数据补充：API 不提供 caps/note 等富信息字段，
+// 静态清单为已知模型补充这些信息；API 返回但静态清单没有的新模型按 API 字段推断。
 // 约定：context 为 null 表示官方未公开数值，界面显示「—」，绝不编造。
 export const API_BASE = 'https://token.sensenova.cn/v1';
-export const DEFAULT_PROBE_MODEL = 'sensenova-6.8-flash';
+export const DEFAULT_PROBE_MODEL = 'sensenova-6.9-flash';
 export const KEYS_URL = 'https://platform.sensenova.cn/console/keys';
 export const DOCS_URL = 'https://platform.sensenova.cn/docs';
 // 外链白名单：页面里「打开管理页 / 官方文档」只允许这些域名，由主进程开系统浏览器。
@@ -34,27 +35,24 @@ export interface SensenovaModel {
   chatProbe: boolean;
 }
 
-// 数据来源：官方文档「模型总览」+ 发布说明（6.8 Flash 原生 256K，Flash-Lite 128K）。
-// images 取保守值：只有明确主打多模态的 6.8 Flash 标 true，避免客户端拼图文数组后命中 400。
+// 数据来源：官方文档「模型总览」+ GET /v1/models 动态拉取交叉核对。
+// images 取保守值：只有明确主打多模态的标 true，避免客户端拼图文数组后命中 400。
+// 此清单作为元数据补充：API 动态拉取为主，静态清单补充 caps/note/context 等富信息。
 const MODELS: Array<Omit<SensenovaModel, 'chatProbe'>> = [
-  { id: 'SN · sensenova-6.8-flash', upstream: 'sensenova-6.8-flash', name: 'SenseNova 6.8 Flash', kind: 'chat', context: 256000, images: true, caps: [CAP.multimodal, CAP.agent],
-    note: '6.8 系列旗舰多模态智能体，原生 256K 上下文，擅长办公 / 设计 / 数据分析。' },
-  { id: 'SN · sensenova-6.8-flash-lite', upstream: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash Lite', kind: 'chat', context: 131072, images: false, caps: [CAP.multimodal],
-    note: '轻量多模态，享有专属积分池（5h 窗口 60k / 周 600k）。按纯文本接入更稳。' },
-  { id: 'SN · sensenova-u1.5-lite', upstream: 'sensenova-u1.5-lite', name: 'SenseNova U1.5 Lite', kind: 'image', context: null, images: true, caps: [CAP.imageGen],
-    note: 'U1.5 图像创作；走 /images/generations，不参与文本可用性检测。' },
-  { id: 'SN · sensenova-u1.5-fast', upstream: 'sensenova-u1.5-fast', name: 'SenseNova U1.5 Fast', kind: 'image', context: null, images: true, caps: [CAP.imageGen],
-    note: 'U1.5 图像创作加速版；走 /images/generations，不参与文本可用性检测。' },
-  { id: 'SN · deepseek-flash', upstream: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', kind: 'chat', context: null, images: false, caps: [CAP.text, CAP.reasoning],
+  { id: 'SN · sensenova-6.9-flash', upstream: 'sensenova-6.9-flash', name: 'SenseNova 6.9 Flash', kind: 'chat', context: 1048576, images: true, caps: [CAP.multimodal, CAP.agent],
+    note: '6.9 系列旗舰多模态智能体，原生 1M 上下文，擅长办公 / 设计 / 数据分析。' },
+  { id: 'SN · sensenova-6.8-flash-lite', upstream: 'sensenova-6.8-flash-lite', name: 'SenseNova 6.8 Flash Lite', kind: 'chat', context: 262144, images: true, caps: [CAP.multimodal],
+    note: '轻量多模态，享有专属积分池（5h 窗口 60k / 周 600k）。' },
+  { id: 'SN · sensenova-u1.6-lite', upstream: 'sensenova-u1.6-lite', name: 'SenseNova U1.6 Lite', kind: 'image', context: null, images: true, caps: [CAP.imageGen],
+    note: 'U1.6 图像创作；走 /images/generations，不参与文本可用性检测。' },
+  { id: 'SN · sensenova-decision', upstream: 'sensenova-decision', name: 'SenseNova Decision', kind: 'chat', context: null, images: false, caps: [CAP.agent],
+    note: '轻量级多模态决策模型，面向 Agent 任务调度与业务自动化。' },
+  { id: 'SN · deepseek-flash', upstream: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', kind: 'chat', context: 1048576, images: true, caps: [CAP.text, CAP.reasoning],
     note: 'DeepSeek V4.1 Flash，通用对话与推理。' },
-  { id: 'SN · deepseek-v4-flash', upstream: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', kind: 'chat', context: null, images: false, caps: [CAP.text],
-    note: 'DeepSeek V4 Flash，轻量通用对话。' },
-  { id: 'SN · glm-5.3', upstream: 'glm-5.3', name: 'GLM-5.3', kind: 'chat', context: null, images: false, caps: [CAP.text, CAP.reasoning],
+  { id: 'SN · glm-5.3', upstream: 'glm-5.3', name: 'GLM-5.3', kind: 'chat', context: 1048576, images: false, caps: [CAP.text, CAP.reasoning],
     note: '智谱 GLM-5.3 旗舰模型。' },
-  { id: 'SN · glm-5.2', upstream: 'glm-5.2', name: 'GLM-5.2', kind: 'chat', context: null, images: false, caps: [CAP.text, CAP.open],
-    note: '智谱 GLM-5.2 开源模型。' },
-  { id: 'SN · kimi-k3', upstream: 'kimi-k3', name: 'Kimi K3', kind: 'chat', context: null, images: false, caps: [CAP.multimodal, CAP.agent, CAP.open],
-    note: 'Kimi K3 开源多模态 Agent（官方标注多模态，按纯文本接入更稳）。' },
+  { id: 'SN · kimi-k3', upstream: 'kimi-k3', name: 'Kimi K3', kind: 'chat', context: 1048576, images: false, caps: [CAP.multimodal, CAP.agent, CAP.open],
+    note: 'Kimi K3 开源多模态 Agent。' },
 ];
 
 export function allModels(): SensenovaModel[] {
