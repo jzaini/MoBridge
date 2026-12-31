@@ -2,7 +2,7 @@
 // 从 types.ts 按领域拆出;子领域类型在 ./target.ts、./model.ts、./sensenova.ts、./atomcode.ts。
 import type { ModelInfo } from './model.ts'
 import type { AtomcodeState } from './atomcode.ts'
-import type { SensenovaState } from './sensenova.ts'
+import type { SensenovaState, AgnesState } from './sensenova.ts'
 import type { ConfigSearchState, ProbeState } from './probe.ts'
 import type { ServiceSettings } from './settings.ts'
 import type { ActivityItem } from './activity.ts'
@@ -65,6 +65,8 @@ export interface ServiceState {
   trae?: { home?: string; file?: string | null; exists?: boolean; running?: boolean; owned?: number; [key: string]: unknown }
   /** 日日新（直连上游，无需本机转发口）：密钥、真实可用性、勾选与写入记录。 */
   sensenova?: SensenovaState
+  /** Agnes（与日日新同构的第四条接入线）：密钥、真实可用性、勾选与写入记录。 */
+  agnes?: AgnesState
   /** AtomCode：本机安装/登录状态、CodingPlan 目录、独立转发口。 */
   atomcode?: AtomcodeState
   /** 三个写入目标的体检快照：客户端配置在不在、里面有没有墨桥写的条目。 */
