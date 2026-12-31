@@ -232,8 +232,14 @@ export async function readTraeModelMaps(file: string) {
 }
 
 // Trae 是否在运行（Windows 用 tasklist；其它平台没有这个约束场景，直接放行）。
-async function traeRunning(): Promise<string | null> {
+// 体检/切换目标会连续调用多次，每次 spawn 一个 tasklist 实测要 1.3 秒——
+// 加一个短 TTL 缓存，把「切换目标卡顿」压掉；写路径传 { fresh: true } 强制重查。
+let runningCache: { at: number, value: string | null } | null = null;
+const RUNNING_CACHE_MS = 5000;
+async function traeRunning({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> {
   if (process.platform !== 'win32' || process.env.MOBRIDGE_ALLOW_RUNNING_CLIENTS === '1') return null;
+  const now = Date.now();
+  if (!fresh && runningCache && now - runningCache.at < RUNNING_CACHE_MS) return runningCache.value;
   const output = await new Promise<string>(resolve => {
     const child = spawn('tasklist', ['/FO', 'CSV', '/NH'], { windowsHide: true });
     let text = '';
@@ -241,10 +247,12 @@ async function traeRunning(): Promise<string | null> {
     child.on('error', () => resolve(''));
     child.on('close', () => resolve(text));
   });
+  let found: string | null = null;
   for (const name of TRAE_PROCESSES) {
-    if (output.toLowerCase().includes(`"${name.toLowerCase()}"`)) return name;
+    if (output.toLowerCase().includes(`"${name.toLowerCase()}"`)) { found = name; break; }
   }
-  return null;
+  runningCache = { at: Date.now(), value: found };
+  return found;
 }
 
 /**
@@ -282,7 +290,7 @@ async function closeTrae(): Promise<{ exePath: string } | null> {
   // 等待进程完全退出、文件句柄释放
   for (let i = 0; i < 10; i++) {
     await new Promise(resolve => setTimeout(resolve, 1000));
-    const stillRunning = await traeRunning();
+    const stillRunning = await traeRunning({ fresh: true });
     if (!stillRunning) break;
   }
   return exePath ? { exePath } : null;
@@ -341,14 +349,14 @@ export async function syncTraeModels(models: any[], baseUrl: string, key: string
     }
     if (!changedKeys.length) return { changed: false, count: models.length, target: 'trae', file: target };
     // Trae 在运行时自动关闭 → 写入 → 重新打开（用户无需手动退出）
-    const running = await traeRunning();
+    const running = await traeRunning({ fresh: true });
     let reopened = false;
     if (running) {
       const closed = await closeTrae();
       if (closed) {
         // 确认进程已退出后再写
         await new Promise(resolve => setTimeout(resolve, 1500));
-        const stillRunning = await traeRunning();
+        const stillRunning = await traeRunning({ fresh: true });
         if (stillRunning) throw new Error(`无法关闭 ${stillRunning}：请手动退出后重试`);
       }
     }
