@@ -67,7 +67,7 @@ const props = defineProps<{ show: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
 const TARGET_LABELS: Record<string, string> = { workbuddy: 'WorkBuddy', dsh: 'DSH', mofang: '墨坊', qoder: 'Qoder', trae: 'Trae' }
-const CHANNEL_LABELS: Record<string, string> = { opencode: 'OpenCode 线', atomcode: 'AtomCode 线', sensenova: '日日新线' }
+const CHANNEL_LABELS: Record<string, string> = { opencode: 'OpenCode 线', atomcode: 'AtomCode 线', sensenova: '日日新线', agnes: 'Agnes 线' }
 
 const report = ref<Record<string, any> | null>(null)
 const loadError = ref('')

@@ -162,9 +162,10 @@ const NO_RETRY = new Set([
   'remove-all', 'import', 'restart', 'remove', 'probe', 'probe-stop', 'oc-probe-selected', 'selection', 'target',
   'service-stop', 'service-start', 'choose-config', 'find-config', 'pick-target-path', 'refresh', 'ac-refresh',
   'sn-save-key', 'sn-clear-key', 'sn-save-base', 'sn-reset-base', 'sn-validate', 'sn-probe', 'sn-selection', 'sn-import', 'sn-remove',
+  'ag-save-key', 'ag-clear-key', 'ag-save-base', 'ag-reset-base', 'ag-validate', 'ag-probe', 'ag-selection', 'ag-import', 'ag-remove',
   'ac-install', 'ac-login', 'ac-save-gateway', 'ac-reset-gateway', 'ac-selection', 'ac-probe', 'ac-import', 'ac-remove',
   'probe-all', 'write-all-targets',
-  'quit-confirm', 'quit-cancel', 'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key',
+  'quit-confirm', 'quit-cancel', 'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key', 'copy-agnes-key',
 ])
 
 // 底层调用：不做闸门、不碰本地忙碌位（闸门与忙碌位由 run / pushBusy 负责）。
@@ -248,17 +249,19 @@ function phaseText(): string {
 // ── 动作名 → 人话 ────────────────────────────────────────────────────────
 // 进度条与"被拦住"的提示都读这一份，避免同一个动作在两个地方有两种叫法。
 const OP_LABEL: Record<string, string> = {
-  import: '写入配置', 'ac-import': '写入配置', 'sn-import': '写入配置',
-  remove: '移除配置', 'ac-remove': '移除配置', 'sn-remove': '移除配置',
-  probe: '检测模型', 'sn-probe': '检测模型', 'ac-probe': '检测模型', 'oc-probe-selected': '检测选中的模型',
+  import: '写入配置', 'ac-import': '写入配置', 'sn-import': '写入配置', 'ag-import': '写入配置',
+  remove: '移除配置', 'ac-remove': '移除配置', 'sn-remove': '移除配置', 'ag-remove': '移除配置',
+  probe: '检测模型', 'sn-probe': '检测模型', 'ac-probe': '检测模型', 'ag-probe': '检测模型', 'oc-probe-selected': '检测选中的模型',
   'probe-stop': '停止检测',
   refresh: '读取模型目录', 'ac-refresh': '读取免费模型目录',
   restart: '重启隔离模型服务',
   'service-stop': '停止本地服务', 'service-start': '启动本地服务',
   target: '切换写入目标',
-  selection: '更新勾选', 'ac-selection': '更新勾选', 'sn-selection': '更新勾选',
+  selection: '更新勾选', 'ac-selection': '更新勾选', 'sn-selection': '更新勾选', 'ag-selection': '更新勾选',
   'ac-install': '安装 AtomCode', 'ac-login': '等待 AtomCode 登录授权', 'ac-detect': '检测 AtomCode 安装情况',
   'sn-validate': '验证 API Key 并检测模型', 'sn-save-key': '保存 API Key',
+  'ag-validate': '验证 API Key 并检测模型', 'ag-save-key': '保存 API Key',
+  'ag-clear-key': '清除 API Key', 'ag-save-base': '保存接口地址', 'ag-reset-base': '恢复默认接口地址',
   'sn-clear-key': '清除 API Key', 'sn-save-base': '保存接口地址', 'sn-reset-base': '恢复默认接口地址',
   'ac-save-gateway': '保存网关地址', 'ac-reset-gateway': '恢复默认网关',
   'inspect-targets': '体检写入目标', settings: '保存设置', 'clear-cache': '清理判定缓存',
@@ -329,6 +332,10 @@ function shortModel(id?: string): string {
 
 export const currentOp = computed<OpInfo | null>(() => {
   const s = state.value
+  // 批量检测/写入时进度由 BatchOpsPanel 弹窗展示，底部进度条不重复显示。
+  // 必须在 probe.running 之前检查——probe-all 会设 probe.running 为 true（OC 线），
+  // 不先拦的话底部进度条会显示 OC 单渠道进度而不是隐藏。
+  if (pendingLocal.value === 'probe-all' || pendingLocal.value === 'write-all-targets') return null
   const probe = (s.probe || {}) as { running?: boolean, current?: string, total?: number, done?: number, concurrency?: number }
   if (probe.running) {
     const total = Number(probe.total) || 0
@@ -343,13 +350,13 @@ export const currentOp = computed<OpInfo | null>(() => {
   }
   if (pendingLocal.value) {
     const name = pendingLocal.value
-    // 批量检测/写入的进度由 BatchOpsPanel 弹窗逐项展示，底部进度条不再重复显示。
-    if (name === 'probe-all' || name === 'write-all-targets') return null
     const prog = name === 'sn-probe' || name === 'sn-validate'
       ? (s.sensenova as { probeProgress?: { done: number, total: number, concurrency: number } | null } | undefined)?.probeProgress
       : name === 'ac-probe'
         ? (s.atomcode as { probeProgress?: { done: number, total: number, concurrency: number } | null } | undefined)?.probeProgress
-        : null
+        : name === 'ag-probe' || name === 'ag-validate'
+          ? (s.agnes as { probeProgress?: { done: number, total: number, concurrency: number } | null } | undefined)?.probeProgress
+          : null
     if (prog && prog.total > 0) return { label: opLabel(name), detail: `${prog.done}/${prog.total} · 并行 ${prog.concurrency}` }
     return { label: opLabel(name) }
   }

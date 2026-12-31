@@ -6,8 +6,8 @@
           <h3>{{ mode === 'probe' ? '检测所有接入模型' : '写入所有接出方' }}</h3>
           <p class="bo-sub">
             {{ mode === 'probe'
-              ? 'OpenCode / AtomCode / 日日新 三条线并行重新获取模型列表并逐个检测可用性。'
-              : '把当前勾选的模型写入 WorkBuddy / DSH / Qoder / Trae，只替换墨桥写入的条目。' }}
+              ? 'OpenCode / AtomCode / 日日新 / Agnes 四条线并行重新获取模型列表并逐个检测可用性。'
+              : '把当前勾选的模型写入 WorkBuddy / DSH / 墨坊 / Qoder，只替换墨桥写入的条目（Trae 为引导式接入）。' }}
           </p>
         </div>
         <NButton size="tiny" quaternary :disabled="busy" @click="emit('close')">关闭</NButton>
@@ -85,13 +85,14 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [], run: [], stop: [] }>()
 
 const TARGET_LABELS: Record<string, string> = { workbuddy: 'WorkBuddy', dsh: 'DSH', mofang: '墨坊', qoder: 'Qoder', trae: 'Trae' }
-const CHANNEL_LABELS: Record<string, string> = { opencode: 'OC 线', atomcode: 'AC 线', sensenova: 'SN 线' }
+const CHANNEL_LABELS: Record<string, string> = { opencode: 'OC 线', atomcode: 'AC 线', sensenova: 'SN 线', agnes: 'AG 线' }
 
 const probeRows = computed(() => {
   const s = props.state
   const probe = (s.probe || {}) as { running?: boolean, current?: string, total?: number, done?: number }
   const ac = (s.atomcode || {}) as { probeProgress?: { done: number, total: number } | null, loggedIn?: boolean, models?: any[] }
   const sn = (s.sensenova || {}) as { probeProgress?: { done: number, total: number } | null, keyPresent?: boolean, validated?: boolean }
+  const ag = (s.agnes || {}) as { probeProgress?: { done: number, total: number } | null, keyPresent?: boolean, validated?: boolean }
   const rows = [
     {
       key: 'opencode', label: 'OpenCode 线',
@@ -120,6 +121,15 @@ const probeRows = computed(() => {
       hint: sn.keyPresent ? undefined : '尚未配置 API Key',
       pct: 0,
     },
+    {
+      key: 'agnes', label: 'Agnes 线',
+      total: ag.probeProgress?.total || 0, done: ag.probeProgress?.done || 0,
+      current: '',
+      state: ag.probeProgress ? (ag.probeProgress.done >= ag.probeProgress.total ? 'ok' : 'run') : (ag.keyPresent ? 'wait' : 'na'),
+      stateText: ag.probeProgress ? (ag.probeProgress.done >= ag.probeProgress.total ? '完成' : '检测中') : (ag.keyPresent ? '待检测' : '未接入'),
+      hint: ag.keyPresent ? undefined : '尚未配置 API Key',
+      pct: 0,
+    },
   ]
   for (const row of rows) row.pct = row.total ? Math.round((row.done / row.total) * 100) : 0
   return rows
@@ -130,9 +140,13 @@ const writeRows = computed(() => {
   // 执行中用 batchWrite，完成后用 writeResult（后端会清空 batchWrite）
   const summary = props.batchWrite?.summary || props.writeResult || []
   return targets.map(target => {
+    // Trae 是引导式接入，不参与写入全部
+    if (target === 'trae') {
+      return { target, channels: [] as Array<{ key: string, state: string, text: string }>, finished: true, state: 'na', stateText: '引导式接入' }
+    }
     const row = summary.find(r => r.target === target)
     const channels: Array<{ key: string, state: string, text: string }> = []
-    for (const key of ['opencode', 'atomcode', 'sensenova'] as const) {
+    for (const key of ['opencode', 'atomcode', 'sensenova', 'agnes'] as const) {
       const hit = row?.[key] as Record<string, unknown> | undefined
       if (!hit) continue
       if ('error' in hit) channels.push({ key, state: 'err', text: '失败：' + String(hit.error).slice(0, 20) })
@@ -160,7 +174,7 @@ function existingCount(target: string): number {
 }
 // 是否有目标已有条目（确认按钮文案）
 const hasExisting = computed(() =>
-  ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae'].some(t => existingCount(t) > 0)
+  ['workbuddy', 'dsh', 'mofang', 'qoder'].some(t => existingCount(t) > 0)
 )
 </script>
 

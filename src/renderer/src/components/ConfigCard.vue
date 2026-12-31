@@ -57,7 +57,7 @@ const props = defineProps<{
   availableCount?: number
 }>()
 
-const ROUTE_LABEL: Record<string, string> = { opencode: 'OpenCode', atomcode: 'AtomCode', sensenova: '日日新' }
+const ROUTE_LABEL: Record<string, string> = { opencode: 'OpenCode', atomcode: 'AtomCode', sensenova: '日日新', agnes: 'Agnes' }
 
 /** 本线独占的条数。老配置认不出归属时 sources 缺这项，退回总数以免凭空说"未写入"。 */
 const mine = computed(() => props.inspection?.sources?.[props.route] || null)

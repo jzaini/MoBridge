@@ -53,10 +53,10 @@
         <div class="header-right">
           <div class="quick-actions">
             <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok' || probingAll"
-              title="一键检测 OpenCode / AtomCode / 日日新 所有接入模型（三线并行）"
+              title="一键检测 OpenCode / AtomCode / 日日新 / Agnes 所有接入模型（四线并行）"
               @click="doProbeAll">检测全部</NButton>
             <NButton size="tiny" quaternary :disabled="phaseInfo.kind !== 'ok' || probingAll"
-              title="把当前勾选的模型写入所有可用接出方（WorkBuddy / DSH / Qoder / Trae）"
+              title="把当前勾选的模型写入所有可用接出方（WorkBuddy / DSH / 墨坊 / Qoder；Trae 为引导式接入）"
               @click="doWriteAll">写入全部</NButton>
             <NButton size="tiny" quaternary class="remove-all-entry"
               :disabled="phaseInfo.kind !== 'ok' || !ownedCount"
@@ -143,7 +143,7 @@
       <div class="quit-modal">
         <b class="qm-title">退出墨桥</b>
         <p class="qm-body">退出后本机转发口将关闭、端口释放。
-          <template v-if="quitDialog?.bridgeCount"><b>{{ targetLabel(quitDialog.target) }}里墨桥写入的 {{ quitDialog.bridgeCount }} 个模型将无法使用</b>（日日新直连的不受影响）。</template>
+          <template v-if="quitDialog?.bridgeCount"><b>{{ targetLabel(quitDialog.target) }}里墨桥写入的 {{ quitDialog.bridgeCount }} 个模型将无法使用</b>（日日新 / Agnes 直连的不受影响）。</template>
           <template v-else>当前目标里没有墨桥写入的条目，退出不影响任何客户端配置。</template>
         </p>
         <NCheckbox v-if="quitDialog?.bridgeCount" v-model:checked="quitRemove" class="quit-remove">
@@ -177,6 +177,7 @@ import SettingsModal from './components/SettingsModal.vue'
 import OpenCodeView from './views/OpenCodeView.vue'
 import AtomCodeView from './views/AtomCodeView.vue'
 import SensenovaView from './views/SensenovaView.vue'
+import AgnesView from './views/AgnesView.vue'
 
 const { choice, isDark, set } = useTheme()
 const { state } = useService()
@@ -258,6 +259,7 @@ const views: Array<{ key: string, label: string, comp: Component }> = [
   { key: 'opencode', label: 'OpenCode', comp: OpenCodeView },
   { key: 'atomcode', label: 'AtomCode', comp: AtomCodeView },
   { key: 'sensenova', label: '日日新', comp: SensenovaView },
+  { key: 'agnes', label: 'Agnes', comp: AgnesView },
 ]
 const active = ref('opencode')
 const activeComp = computed(() => views.find(v => v.key === active.value)?.comp ?? OpenCodeView)
@@ -442,7 +444,7 @@ function doProbeAll() {
   run('probe-all', undefined, 300000).then(envelope => {
     batchBusy.value = false
     if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '检测失败' }); return }
-    note('三条接入线检测完成', 'ok')
+    note('四条接入线检测完成', 'ok')
   }).catch(e => { batchBusy.value = false; notifyFailure(e, { fallback: '检测失败' }) })
 }
 function doProbeAllStop() { void callAction('probe-stop') }
@@ -460,9 +462,10 @@ async function doWriteAllRun() {
     if (!envelope.ok) { notifyFailure(envelope.error, { fallback: '写入失败' }); return }
     const summary = (envelope.result as { summary?: Array<Record<string, unknown>> })?.summary || []
     writeResult.value = summary
-    const okCount = summary.filter((r: any) => !r.opencode?.error && !r.atomcode?.error && !r.sensenova?.error).length
+    const okCount = summary.filter((r: any) => !r.opencode?.error && !r.atomcode?.error && !r.sensenova?.error && !r.agnes?.error).length
     note(`已写入 ${okCount} 个接出方`, 'ok')
-    await inspectTargets()
+    // inspectTargets 失败不阻塞——写入已成功，只是状态体检没跑成
+    await inspectTargets().catch(() => {})
     // 展示 3 秒后自动关闭
     setTimeout(() => { batchOpen.value = false }, 3000)
   } catch (e) { notifyFailure(e, { fallback: '写入失败' }) }
