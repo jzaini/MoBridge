@@ -11,7 +11,7 @@
     </thead>
     <tbody>
       <tr v-for="m in models" :key="m.id"
-        :class="['mo-row', isChecked(m) ? '' : 'mo-unselected']">
+        :class="['mo-row', isChecked(m) ? '' : 'mo-unselected', billingOf(m) === 'paid' ? 'mo-row-paid' : '']">
         <td class="mo-col-check">
           <NCheckbox size="small"
             :checked="isChecked(m)"
@@ -22,7 +22,7 @@
         <td class="mo-col-name">
           <!-- 主名统一为「写入客户端名」：来源前缀与 service/sync/sync.ts 的 SOURCE_OWNERS
                口径一致（OC · / AC · / SN ·），副名才是上游真名。三页由 sourcePrefix 区分。 -->
-          <span class="mo-model-name">{{ sourcePrefix }}{{ m.name || shortId(m.id) }}</span>
+          <span class="mo-model-name">{{ sourcePrefix }}{{ m.name || shortId(m.id) }}<em v-if="kindLabel(m)" class="mo-kind" :class="'mo-kind-' + kindOf(m)" :title="kindTip(m)">{{ kindLabel(m) }}</em><em v-if="billingOf(m) === 'paid'" class="mo-billing-paid" title="Pro 系按量计费，账户余额不足会 403 insufficient_user_quota">收费</em></span>
           <span class="mo-model-id mono">{{ shortId(m.id) }}</span>
         </td>
         <td class="mo-col-cap">
@@ -116,6 +116,10 @@ const props = defineProps<{
   checkingIds?: string[] | null
   /** 耗时覆盖表（日日新的 latencyMs 口径与 OpenCode 的 durationMs 不同）。 */
   latencyText?: Record<string, string> | null
+  /** 计费口径表（仅 Agnes 用）：paid 的行整行警告色高亮 + 「收费」徽章，防误勾。 */
+  billingMap?: Record<string, 'free' | 'paid'> | null
+  /** 模型类别表（仅 Agnes 用）：非 chat 模型标「图像 / 视频 / 系统一」及协议端点。 */
+  kindMap?: Record<string, 'chat' | 'image' | 'video' | 'systemone'> | null
 }>()
 const emit = defineEmits<{
   (e: 'select', modelId: string, checked: boolean): void
@@ -208,6 +212,27 @@ function timingText(id: string): string {
 function shortId(id: string): string {
   return String(id || '').replace(/^opencode\//, '')
 }
+function billingOf(m: ModelRow): 'free' | 'paid' | undefined {
+  return props.billingMap?.[m.id]
+}
+const KIND_LABEL: Record<string, string> = { chat: '文本', image: '图像', video: '视频', systemone: '系统一' }
+const KIND_TIP: Record<string, string> = {
+  chat: '文本 / 推理模型 · POST /chat/completions',
+  image: '图像生成 · POST /images/generations（与文本协议不同）',
+  video: '视频生成 · POST /videos（mode=text，与文本协议不同）',
+  systemone: 'System One · POST /systemone（questions 对象 + state）',
+}
+function kindOf(m: ModelRow): string | undefined {
+  return props.kindMap?.[m.id]
+}
+function kindLabel(m: ModelRow): string {
+  const kind = kindOf(m)
+  return kind && kind !== 'chat' ? KIND_LABEL[kind] || '' : ''
+}
+function kindTip(m: ModelRow): string {
+  const kind = kindOf(m)
+  return kind ? KIND_TIP[kind] || '' : ''
+}
 </script>
 
 <style scoped>
@@ -221,6 +246,22 @@ function shortId(id: string): string {
 .mo-row:hover > td { background: var(--hover); }
 .mo-row.mo-unselected > td:first-child { opacity: .55; }
 .mo-row:last-child > td { border-bottom: 0; }
+/* 收费模型：整行淡警告底色 + 左侧警告竖条，勾选时一眼可辨 */
+.mo-row-paid > td { background: var(--warning-background); }
+.mo-row-paid:hover > td { background: color-mix(in srgb, var(--warning-background) 75%, var(--hover)); }
+.mo-row-paid > td:first-child { box-shadow: inset 3px 0 0 var(--warning-text); }
+.mo-billing-paid {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px;
+  font-size: 10px; font-style: normal; font-weight: 600; vertical-align: 1px;
+  color: var(--warning-text); background: var(--surface); border: 1px solid var(--warning-text);
+}
+.mo-kind {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px;
+  font-size: 10px; font-style: normal; font-weight: 600; vertical-align: 1px;
+  color: var(--accent-text); background: var(--detail-background); border: 1px solid var(--accent);
+}
+.mo-kind-video { color: var(--warning-text); border-color: var(--warning-text); }
+.mo-kind-systemone { color: var(--muted); border-color: var(--subtle-line); }
 .mo-col-check { width: 7%; }
 .mo-col-name { width: 24%; }
 .mo-col-cap { width: 16%; }
