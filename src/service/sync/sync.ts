@@ -18,6 +18,7 @@ export const SOURCE_OWNERS = {
   opencode: OWNER,
   atomcode: `${KERNEL_OWNER.mobridge}-atomcode-v1`,
   sensenova: `${KERNEL_OWNER.mobridge}-sensenova-v1`,
+  agnes: `${KERNEL_OWNER.mobridge}-agnes-v1`,
 } as const;
 export type SourceKind = keyof typeof SOURCE_OWNERS;
 export const OWNER_FIELD = 'mobridgeOwner';

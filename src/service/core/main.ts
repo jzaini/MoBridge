@@ -33,8 +33,18 @@ import {
   readSelection as snReadSelection, saveSelection as snSaveSelection,
   API_BASE as SN_API_BASE, DEFAULT_PROBE_MODEL as SN_PROBE_MODEL,
   KEYS_URL as SN_KEYS_URL, DOCS_URL as SN_DOCS_URL, CONTEXT_UNKNOWN as SN_CONTEXT_UNKNOWN,
+  type SensenovaModel,
 } from '../config/sensenova.ts';
-import { validateKey as snValidate, probeAll as snProbeAll } from '../domain/sensenova.ts';
+import { validateKey as snValidate, probeAll as snProbeAll, fetchModels as snFetchModelsApi, mergeModels as snMergeModels } from '../domain/sensenova.ts';
+import {
+  allModels as agModels, chatModels as agChatModels, readKey as agReadKey, saveKey as agSaveKey, clearKey as agClearKey,
+  maskKey as agMaskKey, readApiBase as agReadApiBase, saveApiBase as agSaveApiBase,
+  readSelection as agReadSelection, saveSelection as agSaveSelection,
+  API_BASE as AG_API_BASE, DEFAULT_PROBE_MODEL as AG_PROBE_MODEL,
+  KEYS_URL as AG_KEYS_URL, DOCS_URL as AG_DOCS_URL, CONTEXT_UNKNOWN as AG_CONTEXT_UNKNOWN,
+  type AgnesModel,
+} from '../config/agnes.ts';
+import { validateKey as agValidate, probeAll as agProbeAll, fetchModels as agFetchModelsApi, mergeModels as agMergeModels } from '../domain/agnes.ts';
 import { createProbeCache } from '../domain/probe-cache.ts';
 import { normalizeSettings, pickKnownKeys } from '../domain/settings.ts';
 import { runWithConcurrency } from '../domain/pool.ts';
@@ -117,12 +127,31 @@ let traeInfo = await describeTrae(traeOptions());
 const traeAttachment = () => ({
   home: traeInfo.home, file: traeInfo.file, exists: traeInfo.exists, running: traeInfo.running,
 });
-// 日日新：没有动态模型目录，也没有本机转发口——客户端直接连上游，用的是用户自己的 Key。
-// 所以这里只管三件事：Key 存哪、真实可用性怎么量、勾选写进哪个目标。
+// 日日新：上游提供 GET /v1/models 动态目录接口，模型清单不再硬编码。
+// 动态拉取成功后 snDynamicModels 替代静态清单；拉取失败降级到静态清单。
 let snKey = await snReadKey(dataDir);
 let snBase = await snReadApiBase(dataDir);
 let snSelection = await snReadSelection(dataDir) ?? snChatModels().map(model => model.upstream);
 let snValidation: Awaited<ReturnType<typeof snValidate>> & { time?: string } | null = null;
+// 动态模型清单：null = 尚未拉取或拉取失败（降级静态清单）；有值 = 动态清单
+let snDynamicModels: SensenovaModel[] | null = null;
+// 拉取动态清单并更新 snDynamicModels + snSelection（过滤掉已下线的模型）
+async function snRefreshDynamicModels(signal?: AbortSignal | null): Promise<void> {
+  if (!snKey) return;
+  const api = await snFetchModelsApi(snKey, { baseUrl: snBase.apiBase, signal });
+  if (api && api.length) {
+    snDynamicModels = snMergeModels(api);
+    // 过滤勾选：去掉上游已下线的模型，保留仍存在的
+    const validIds = new Set(snDynamicModels.map(m => m.upstream));
+    snSelection = snSelection.filter(id => validIds.has(id));
+  } else {
+    snDynamicModels = null; // 降级静态清单
+  }
+}
+// 统一取模型清单：动态优先，静态兜底
+const snModelsList = () => snDynamicModels ?? snModels();
+// 统一取对话模型清单（排除图像生成）
+const snChatModelsList = () => snModelsList().filter(m => m.chatProbe !== false);
 // 上一轮的鉴权结论留在 status.json 里：Key 没变（掩码一致）就沿用，
 // 别让每次重启把「已通过」打成「未验证」。Key 变过就当没验过，等页面自动补验。
 if (previous.sensenova?.validated === true && previous.sensenova?.keyMask === snMaskKey(snKey))
@@ -134,11 +163,48 @@ let snProbeProgress: { done: number, total: number, concurrency: number } | null
 const snSnapshot = () => ({
   keyPresent: !!snKey, keyMask: snMaskKey(snKey),
   validated: snValidation?.ok === true, validation: snValidation,
-  models: snModels(), probeResults: snProbeResults, selection: snSelection,
+  models: snModelsList(), probeResults: snProbeResults, selection: snSelection,
+  // 清单来源：live = 上游 /v1/models 动态拉取；static = 拉取失败降级静态元数据清单
+  catalogSource: snDynamicModels ? 'live' : 'static',
   probeProgress: snProbeProgress,
   apiBase: snBase.apiBase, apiBaseCustom: snBase.custom, apiBaseDefault: SN_API_BASE,
   probeModel: SN_PROBE_MODEL, contextUnknown: SN_CONTEXT_UNKNOWN,
   keysUrl: SN_KEYS_URL, docsUrl: SN_DOCS_URL, write: snLastWrite,
+});
+// Agnes AI：与日日新同构（OpenAI 兼容 + 上游 /v1/models + 客户端直连），第四条接入线。
+// 免费用户 RPM=20；视频与 SystemOne 端点独立，仅展示不接入文本探测/写入。
+let agKey = await agReadKey(dataDir);
+let agBase = await agReadApiBase(dataDir);
+let agSelection = await agReadSelection(dataDir) ?? agChatModels().map(model => model.upstream);
+let agValidation: Awaited<ReturnType<typeof agValidate>> & { time?: string } | null = null;
+if (previous.agnes?.validated === true && previous.agnes?.keyMask === agMaskKey(agKey))
+  agValidation = previous.agnes.validation ?? null;
+let agDynamicModels: AgnesModel[] | null = null;
+async function agRefreshDynamicModels(signal?: AbortSignal | null): Promise<void> {
+  if (!agKey) return;
+  const api = await agFetchModelsApi(agKey, { baseUrl: agBase.apiBase, signal });
+  if (api && api.length) {
+    agDynamicModels = agMergeModels(api);
+    const validIds = new Set(agDynamicModels.map(m => m.upstream));
+    agSelection = agSelection.filter(id => validIds.has(id));
+  } else {
+    agDynamicModels = null;
+  }
+}
+const agModelsList = () => agDynamicModels ?? agModels();
+const agChatModelsList = () => agModelsList().filter(m => m.chatProbe !== false);
+let agProbeResults = {};
+let agLastWrite: { time: string, target: string, count: number, changed: boolean } | null = null;
+let agProbeProgress: { done: number, total: number, concurrency: number } | null = null;
+const agSnapshot = () => ({
+  keyPresent: !!agKey, keyMask: agMaskKey(agKey),
+  validated: agValidation?.ok === true, validation: agValidation,
+  models: agModelsList(), probeResults: agProbeResults, selection: agSelection,
+  catalogSource: agDynamicModels ? 'live' : 'static',
+  probeProgress: agProbeProgress,
+  apiBase: agBase.apiBase, apiBaseCustom: agBase.custom, apiBaseDefault: AG_API_BASE,
+  probeModel: AG_PROBE_MODEL, contextUnknown: AG_CONTEXT_UNKNOWN,
+  keysUrl: AG_KEYS_URL, docsUrl: AG_DOCS_URL, write: agLastWrite,
 });
 // AtomCode：本机要装客户端、要登录、上游还要注入专属头，所以这一路必须走独立转发口。
 // 状态里只暴露「装没装 / 登没登 / 目录从哪来 / 转发口在哪」，token 本身不出主进程。
@@ -193,6 +259,7 @@ const PROVIDER_PREFIX: Record<keyof typeof SOURCE_OWNERS, string> = {
   opencode: KERNEL_OWNER.mobridge,
   atomcode: `${KERNEL_OWNER.mobridge}-atomcode`,
   sensenova: `${KERNEL_OWNER.mobridge}-sensenova`,
+  agnes: `${KERNEL_OWNER.mobridge}-agnes`,
 };
 function emptySourceCounts() {
   const counts: Record<string, any> = {};
@@ -300,7 +367,7 @@ async function refreshTargets() {
   } catch (error: any) { log.write(`${new Date().toISOString()} 目标体检失败：${error.message}\n`); }
 }
 
-let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: process.env.MOBRIDGE_VERSION || '0.2.1', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, targets: {}, settings: serviceSettings, cacheEntries: 0, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment(), sensenova: snSnapshot(), atomcode: acSnapshot() };
+let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: process.env.MOBRIDGE_VERSION || '0.2.1', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, targets: {}, settings: serviceSettings, cacheEntries: 0, dsh: dshAttachment(), mofang: mofangAttachment(), qoder: qoderAttachment(), trae: traeAttachment(), sensenova: snSnapshot(), agnes: agSnapshot(), atomcode: acSnapshot() };
 // 状态写入串行化：一个慢的异步更新不能盖掉后发生的状态。
 let statusWrites = Promise.resolve();
 function update(patch) {
@@ -425,16 +492,22 @@ async function snapshotTarget(target: TargetKey, nextSettings = settings) {
 function sameConfigFile(left: string, right: string) {
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
-async function writeAllSources(target: TargetKey, empty = false) {
-  const published = empty ? [] : publishedModels().filter(model => !(settings.excludedModels || []).includes(model.id));
-  const atomcode = empty ? [] : acModels().filter(model => acSelection.includes(model.upstream) && acModelProbe[model.upstream]?.reason !== 'rejected');
-  const sensenova = empty ? [] : snModels().filter(model => snSelection.includes(model.upstream) && model.chatProbe !== false);
-  if (!empty && target === 'trae' && [...published, ...atomcode, ...sensenova].length)
+// 写入各来源到目标。skip 里的来源完全不碰——门禁拦下（写空集）时既不该写新目标，
+// 也不该清旧目标，否则两边都没了。
+async function writeAllSources(target: TargetKey, empty = false, skip: string[] = []) {
+  const skipSet = new Set(skip);
+  const published = skipSet.has('opencode') ? null : (empty ? [] : publishedModels().filter(model => !(settings.excludedModels || []).includes(model.id)));
+  const atomcode = skipSet.has('atomcode') ? null : (empty ? [] : acWritableModels());
+  const sensenova = skipSet.has('sensenova') ? null : (empty ? [] : snWritableModels());
+  const agnes = skipSet.has('agnes') ? null : (empty ? [] : agWritableModels());
+  if (!empty && target === 'trae' && [published, atomcode, sensenova, agnes].some(list => list && list.length))
     throw new Error('Trae 仅支持引导式接入，无法自动迁移模型；请关闭「切换目标时迁移配置」后切换，或先清空勾选');
+  const done = { changed: false, count: 0, skipped: true };
   return {
-    opencode: await writePublished(target, published),
-    atomcode: await writeAtomcode(target, atomcode),
-    sensenova: await writeSensenova(target, sensenova),
+    opencode: published === null ? done : await writePublished(target, published),
+    atomcode: atomcode === null ? done : await writeAtomcode(target, atomcode),
+    sensenova: sensenova === null ? done : await writeSensenova(target, sensenova),
+    agnes: agnes === null ? done : await writeAgnes(target, agnes),
   };
 }
 function queueConfigWrite<T>(work: () => Promise<T>): Promise<T> {
@@ -586,7 +659,7 @@ function noteActivity(progress) {
 let probing = false, probeTask;
 // 「停止检测」的分线标志：置 true 后各线探测循环跳过队首未开始的模型（正在跑的单个
 // 请求等它自然结束，最长 60s）。每次新一轮探测开始时由入口重置。
-const probeStop = { oc: false, sn: false, ac: false };
+const probeStop = { oc: false, sn: false, ac: false, ag: false };
 // 每轮探测一个 AbortController（scope）：stopProbes 除了置标志位，还要 abort 在跑的请求——
 // 只靠标志位的话，正在跑的单个请求要等各自超时才结束（OC 默认 300s，用户实锤「停止中太久」）。
 // 多线并测时各持各的 scope：新开一轮不影响已有轮的 signal 引用；停止时全部 abort。
@@ -989,6 +1062,7 @@ async function removeAllWrites() {
       ['opencode', t => writePublished(t, [])],
       ['atomcode', t => writeAtomcode(t, [])],
       ['sensenova', t => writeSensenova(t, [])],
+      ['agnes', t => writeAgnes(t, [])],
     ];
     for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae']) {
       for (const [channel, write] of channels) {
@@ -1003,7 +1077,8 @@ async function removeAllWrites() {
     // snLastWrite 只在 snImport/snRemove 里置空，这条批量路径不推的话，
     // 日日新页的写入徽标会残留旧值（S-27 同款「改了内存没推」）。
     snLastWrite = null;
-    update({ sensenova: snSnapshot(), atomcode: acSnapshot() });
+    agLastWrite = null;
+    update({ sensenova: snSnapshot(), atomcode: acSnapshot(), agnes: agSnapshot() });
     await refreshTargets();
     const failed = summary.filter(row => row.skipped);
     return { ok: failed.length === 0, summary, failed: failed.length };
@@ -1015,11 +1090,11 @@ async function removeImported() {
   return sync;
 }
 
-// 一键检测所有接入模型：三条线**并行**，每条线先重新获取模型列表，再逐个检测可用性。
+// 一键检测所有接入模型：四条线**并行**，每条线先重新获取模型列表，再逐个检测可用性。
 // 串行的话 OC 探测（11 个模型，每个几秒到几十秒）跑完才轮到 AC/SN——用户只看到 OC 在跑，
-// 以为其他线没检测（用户实锤）。并行后三线同时推进，各线进度在各自状态里。
+// 以为其他线没检测（用户实锤）。并行后四线同时推进，各线进度在各自状态里。
 async function probeAllLines() {
-  const [opencode, atomcode, sensenova] = await Promise.all([
+  const [opencode, atomcode, sensenova, agnes] = await Promise.all([
     // OC 线：重新读取目录 → 逐个探测（startProbes 启动后返回，需等 probeTask 真正完成）
     (async () => {
       try {
@@ -1063,7 +1138,7 @@ async function probeAllLines() {
         // 所以先跑 snProbeAction，再在末尾保留进度
         const result = await snProbeAction(null);
         // snProbeAction 末尾已设 probeProgress（done === total），这里再确认一次
-        const snTotal = snModels().length;
+        const snTotal = snModelsList().length;
         snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
         update({ sensenova: snSnapshot() });
         return result;
@@ -1073,10 +1148,24 @@ async function probeAllLines() {
         return { error: e.message };
       }
     })(),
+    // AG 线：与 SN 同构（agProbeAction 内部处理密钥与动态目录）
+    (async () => {
+      try {
+        const result = await agProbeAction(null);
+        const agTotal = agModelsList().length;
+        agProbeProgress = { done: agTotal, total: agTotal, concurrency: probeConcurrency() };
+        update({ agnes: agSnapshot() });
+        return result;
+      } catch (e: any) {
+        agProbeProgress = null;
+        update({ agnes: agSnapshot() });
+        return { error: e.message };
+      }
+    })(),
   ]);
   // 完成后显式推送各线状态——各页面据此刷新模型列表与检测结果
-  update({ atomcode: acSnapshot(), sensenova: snSnapshot() });
-  return { opencode, atomcode, sensenova };
+  update({ atomcode: acSnapshot(), sensenova: snSnapshot(), agnes: agSnapshot() });
+  return { opencode, atomcode, sensenova, agnes };
 }
 
 // 一键写入所有接出方：把当前各线勾选的模型写入全部可用目标。
@@ -1084,9 +1173,10 @@ async function writeAllTargets() {
   return queueConfigWrite(async () => {
     const summary: Array<Record<string, unknown>> = [];
     const published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id));
-    const acModelsList = acModels().filter(m => acSelection.includes(m.upstream) && acModelProbe[m.upstream]?.reason !== 'rejected');
-    const snModelsList = snChatModels().filter(m => snSelection.includes(m.upstream));
-    for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder', 'trae'] as const) {
+    const acModelsList = acWritableModels();
+    const snWritable = snWritableModels();
+    const agWritable = agWritableModels();
+    for (const target of ['workbuddy', 'dsh', 'mofang', 'qoder'] as const) {
       const row: Record<string, unknown> = { target };
       try {
         if (published.length) {
@@ -1098,17 +1188,29 @@ async function writeAllTargets() {
         if (acModelsList.length) {
           const r = await writeAtomcode(target, acModelsList);
           row.atomcode = { changed: r.changed, count: r.count };
+        } else if (acSelection.length && !acModelsList.length) {
+          row.atomcode = { error: '勾选的 AC 模型未检测或检测未通过' };
         }
       } catch (e: any) { row.atomcode = { error: e.message }; }
       try {
-        if (snModelsList.length && snKey) {
-          const r = await writeSensenova(target, snModelsList);
+        if (snWritable.length && snKey) {
+          const r = await writeSensenova(target, snWritable);
           row.sensenova = { changed: r.changed, count: r.count };
+        } else if (snSelection.length && snKey && !snWritable.length) {
+          row.sensenova = { error: '勾选的 SN 模型未检测或检测未通过' };
         }
       } catch (e: any) { row.sensenova = { error: e.message }; }
+      try {
+        if (agWritable.length && agKey) {
+          const r = await writeAgnes(target, agWritable);
+          row.agnes = { changed: r.changed, count: r.count };
+        } else if (agSelection.length && agKey && !agWritable.length) {
+          row.agnes = { error: '勾选的 AG 模型未检测或检测未通过' };
+        }
+      } catch (e: any) { row.agnes = { error: e.message }; }
       summary.push(row);
       // 逐项推送进度：弹窗按「目标 × 渠道」实时回报，不用等全部写完才知道写到哪了。
-      update({ batchWrite: { running: true, done: summary.length, total: 5, summary: [...summary] } });
+      update({ batchWrite: { running: true, done: summary.length, total: 4, summary: [...summary] } });
     }
     update({ batchWrite: null });
     await refreshTargets();
@@ -1413,15 +1515,15 @@ async function writeAtomcode(target, models) {
 }
 async function acImport() {
   return queueConfigWrite(async () => {
-    // 被上游明确拒绝（套餐未启用/已下线）的模型不写入——写进客户端只会换来
-    // 一条伪装成回复的"参数错误"。网络原因（inconclusive）不下结论，照常放行。
-    const usable = model => acModelProbe[model.upstream]?.reason !== 'rejected';
-    const usableCount = acSelection.filter(id => usable({ upstream: id })).length;
-    const chosen = acModels().filter(model => acSelection.includes(model.upstream) && usable(model));
+    // 四条线统一门禁：必须检测通过（ok）才写入；未检测 / 检测不可用一律拦。
+    const chosen = acWritableModels();
     const active = state.target || 'workbuddy';
+    if (!chosen.length && acSelection.length) {
+      return { changed: false, count: 0, target: active, blocked: acSelection.length, message: '勾选的模型尚未检测或检测未通过，请先检测后再写入' };
+    }
     const result = await writeAtomcode(active, chosen);
     update({ atomcode: acSnapshot() });
-    return { ...result, target: active, blocked: acSelection.length - usableCount };
+    return { ...result, target: active, blocked: acSelection.length - chosen.length };
   });
 }
 async function acRemove() {
@@ -1439,7 +1541,7 @@ async function acRemove() {
 // 靠 owner / providerId 区分来源，三方写同一份 models.json 也互不擦除。
 const snClient = {
   // ── 命名契约（2026-11-28 用户定案，全客户端统一）──
-  // id 字段 = 转发口/上游认的名字：SN 直连商汤 → 上游真名（sensenova-6.8-flash）；
+  // id 字段 = 转发口/上游认的名字：SN 直连商汤 → 上游真名（sensenova-6.9-flash）；
   //   OC/AC 经本机转发口 → 展示名（OC · x / AC · x，转发口按它路由）。
   // name/label 字段 = 一律 `家族前缀 · 目录展示名`（SN · xxx / AC · xxx / OC · xxx）——
   //   用户在任何客户端里都能一眼认出是墨桥哪条线的模型；禁止裸名、也禁止抄 id
@@ -1452,8 +1554,10 @@ const snClient = {
 async function snSyncState() {
   snKey = await snReadKey(dataDir);
   snBase = await snReadApiBase(dataDir);
+  // Key 在就拉动态清单，失败降级静态
+  if (snKey) await snRefreshDynamicModels();
   const saved = await snReadSelection(dataDir);
-  const known = snChatModels().map(model => model.upstream);
+  const known = snChatModelsList().map(model => model.upstream);
   snSelection = (saved === null ? known : saved).filter(id => known.includes(id));
   update({ sensenova: snSnapshot() });
   return snSnapshot();
@@ -1506,7 +1610,12 @@ async function writeSensenova(target, models) {
 async function snImport() {
   if (!snKey) throw new Error('请先填写日日新 API Key');
   return queueConfigWrite(async () => {
-    const chosen = snChatModels().filter(model => snSelection.includes(model.upstream));
+    // 四条线统一门禁：必须检测通过（ok）才写入；未检测 / 检测不可用一律拦。
+    const chosen = snWritableModels();
+    if (!chosen.length && snSelection.length) {
+      const probed = snSelection.some(id => snProbeResults[id]);
+      return { changed: false, count: 0, target: state.target || 'workbuddy', blocked: snSelection.length, message: probed ? '勾选的模型检测均未通过，请重新检测后再写入' : '勾选的模型尚未检测，请先检测后再写入' };
+    }
     const active = state.target || 'workbuddy';
     const result = await writeSensenova(active, chosen);
     snLastWrite = { time: new Date().toISOString(), target: active, count: result.count ?? chosen.length, changed: result.changed !== false };
@@ -1523,17 +1632,133 @@ async function snRemove() {
     return { ...result, target: active };
   });
 }
+
+// ── Agnes AI ─────────────────────────────────────────────────────────────
+// 与日日新同构：OpenAI 兼容 + 上游 /v1/models + 客户端直连上游，无本机转发口。
+// 命名契约与 SN 一致：id = 上游真名（agnes-3.0-flash）；label = `AG · 目录展示名`。
+const agClient = {
+  idOf: (model: { upstream: string }) => model.upstream,
+  labelOf: (model: { id: string, name?: string }) => model.name ? `AG · ${model.name}` : model.id,
+};
+async function agSyncState() {
+  agKey = await agReadKey(dataDir);
+  agBase = await agReadApiBase(dataDir);
+  if (agKey) await agRefreshDynamicModels();
+  const saved = await agReadSelection(dataDir);
+  // 模型类型不限制：勾选里可以含图像/视频/系统一，过滤时用全量清单而不是 chat 清单。
+  // 默认勾选仍只给文本模型（不把视频/图像一上来全勾上）。
+  const known = agModelsList().map(model => model.upstream);
+  const defaults = agChatModelsList().map(model => model.upstream);
+  agSelection = (saved === null ? defaults : saved).filter(id => known.includes(id));
+  update({ agnes: agSnapshot() });
+  return agSnapshot();
+}
+async function writeAgnes(target, models) {
+  if (models.length && !agKey) throw new Error('请先填写 Agnes API Key');
+  const endpoint = agBase.apiBase;
+  const credential = agKey || '';
+  if (target === 'dsh')
+    return syncDshProvider(dshProfiles, models, endpoint, credential, {
+      allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-agnes`, displayName: '墨桥 · Agnes',
+      ...agClient,
+    });
+  if (target === 'mofang') {
+    mofangInfo = await describeMofang(mofangOptions());
+    const { file } = await resolveMofangConfig(mofangOptions());
+    return syncMofangProvider(models, endpoint, credential, {
+      file, allowEmpty: true, providerId: `${KERNEL_OWNER.mobridge}-agnes`,
+      owner: SOURCE_OWNERS.agnes, name: '墨桥 · Agnes', ...agClient,
+    });
+  }
+  if (target === 'qoder') {
+    const { file } = await resolveQoderConfig(qoderOptions());
+    return syncQoderProviders(models, endpoint, credential, {
+      file, allowEmpty: true, source: 'agnes', owner: SOURCE_OWNERS.agnes, ...agClient,
+    });
+  }
+  if (target === 'trae') {
+    // Trae 引导式接入：与 SN 同一口径，直写条目界面不可见，改引导手动添加。
+    if (models.length) return { changed: false, count: 0, skipped: true, target: 'trae', message: 'Trae 采用引导式接入：请按页面的填写参数在 Trae 里手动添加模型' };
+    const { file } = await resolveTraeState(traeOptions());
+    return syncTraeModels([], '', '', { file, allowEmpty: true, owner: SOURCE_OWNERS.agnes });
+  }
+  if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请先导入并选择 models.json');
+  // WorkBuddy 平铺清单：id 必须是上游真名（agnes-3.0-flash），name 用 `AG · 展示名`。
+  return syncModels(modelsFile, models, `${endpoint}/chat/completions`, credential, {
+    allowEmpty: true, requireExisting: process.platform === 'win32',
+    owner: SOURCE_OWNERS.agnes, clientId: model => model.upstream, labelOf: agClient.labelOf,
+  });
+}
+async function agImport() {
+  if (!agKey) throw new Error('请先填写 Agnes API Key');
+  return queueConfigWrite(async () => {
+    // 四条线统一门禁：必须检测通过（ok）才写入；未检测 / 检测不可用一律拦。
+    const chosen = agWritableModels();
+    if (!chosen.length && agSelection.length) {
+      const probed = agSelection.some(id => agProbeResults[id]);
+      return { changed: false, count: 0, target: state.target || 'workbuddy', blocked: agSelection.length, message: probed ? '勾选的模型检测均未通过，请重新检测后再写入' : '勾选的模型尚未检测，请先检测后再写入' };
+    }
+    const active = state.target || 'workbuddy';
+    const result = await writeAgnes(active, chosen);
+    agLastWrite = { time: new Date().toISOString(), target: active, count: result.count ?? chosen.length, changed: result.changed !== false };
+    update({ agnes: agSnapshot() });
+    return { ...result, target: active };
+  });
+}
+async function agRemove() {
+  return queueConfigWrite(async () => {
+    const active = state.target || 'workbuddy';
+    const result = await writeAgnes(active, []);
+    if (result.changed !== false) agLastWrite = null;
+    update({ agnes: agSnapshot() });
+    return { ...result, target: active };
+  });
+}
+async function agValidateAction() {
+  if (!agKey) throw new Error('尚未配置 API Key，请先填写');
+  const scope = beginProbeScope();
+  await agRefreshDynamicModels(scope.signal);
+  update({ agnes: agSnapshot() });
+  const result = await agValidate(agKey, { baseUrl: agBase.apiBase, preferred: AG_PROBE_MODEL, timeoutMs: serviceSettings.sensenovaTimeoutMs, signal: scope.signal });
+  agValidation = { ...result, time: new Date().toISOString() };
+  try {
+    if (result.ok) { probeStop.ag = false; const agTotal = agModelsList().length; agProbeResults = await agProbeAll(agKey, agModelsList(), { baseUrl: agBase.apiBase, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.ag, signal: scope.signal, onProgress: (done, total) => { agProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ agnes: agSnapshot() }); } }); agProbeProgress = { done: agTotal, total: agTotal, concurrency: probeConcurrency() }; update({ agnes: agSnapshot() }); }
+  } finally { activeProbeScopes.delete(scope); }
+  const agTotal = agModelsList().length;
+  agProbeProgress = { done: agTotal, total: agTotal, concurrency: probeConcurrency() };
+  update({ agnes: agSnapshot() });
+  return { ...result, available: Object.values(agProbeResults).filter((item: any) => item?.ok === true).length };
+}
+async function agProbeAction(only) {
+  if (!agKey) throw new Error('尚未配置 API Key，请先填写');
+  const ids = Array.isArray(only) && only.length ? only : null;
+  const scope = beginProbeScope();
+  await agRefreshDynamicModels(scope.signal);
+  update({ agnes: agSnapshot() });
+  try {
+    probeStop.ag = false;
+    agProbeResults = { ...agProbeResults, ...await agProbeAll(agKey, agModelsList(), { baseUrl: agBase.apiBase, only: ids, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.ag, signal: scope.signal, onProgress: (done, total) => { agProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ agnes: agSnapshot() }); } }) };
+  } finally { activeProbeScopes.delete(scope); }
+  // 进度分母跟随本轮实际检测的目标数：检测选中 = 勾选数，检测全部 = 全量。
+  const agTotal = ids ? ids.length : agModelsList().length;
+  agProbeProgress = { done: agTotal, total: agTotal, concurrency: probeConcurrency() };
+  update({ agnes: agSnapshot() });
+  return { available: Object.values(agProbeResults).filter((item: any) => item?.ok === true).length };
+}
 async function snValidateAction() {
   if (!snKey) throw new Error('尚未配置 API Key，请先填写');
   const scope = beginProbeScope();
+  // 先拉动态模型清单，再鉴权 + 探测——确保模型列表是最新的
+  await snRefreshDynamicModels(scope.signal);
+  update({ sensenova: snSnapshot() });
   const result = await snValidate(snKey, { baseUrl: snBase.apiBase, preferred: SN_PROBE_MODEL, timeoutMs: serviceSettings.sensenovaTimeoutMs, signal: scope.signal });
   snValidation = { ...result, time: new Date().toISOString() };
   // 鉴权通过就把每个模型都真跑一遍：账号能连不等于每个模型都可用。
   try {
-    if (result.ok) { probeStop.sn = false; const snTotal = snModels().length; snProbeResults = await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }); snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); }
+    if (result.ok) { probeStop.sn = false; const snTotal = snModelsList().length; snProbeResults = await snProbeAll(snKey, snModelsList(), { baseUrl: snBase.apiBase, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }); snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); }
   } finally { activeProbeScopes.delete(scope); }
   // snSnapshot() 现在含 probeProgress，末尾 update 不再丢失
-  const snTotal = snModels().length;
+  const snTotal = snModelsList().length;
   snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
   update({ sensenova: snSnapshot() });
   return { ...result, available: Object.values(snProbeResults).filter((item: any) => item?.ok === true).length };
@@ -1542,16 +1767,26 @@ async function snProbeAction(only) {
   if (!snKey) throw new Error('尚未配置 API Key，请先填写');
   const ids = Array.isArray(only) && only.length ? only : null;
   const scope = beginProbeScope();
+  // 探测前先拉动态模型清单（确保清单是最新的）
+  await snRefreshDynamicModels(scope.signal);
+  update({ sensenova: snSnapshot() });
   try {
     probeStop.sn = false;
-    snProbeResults = { ...snProbeResults, ...await snProbeAll(snKey, snModels(), { baseUrl: snBase.apiBase, only: ids, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }) };
+    snProbeResults = { ...snProbeResults, ...await snProbeAll(snKey, snModelsList(), { baseUrl: snBase.apiBase, only: ids, timeoutMs: serviceSettings.sensenovaTimeoutMs, concurrency: probeConcurrency(), shouldStop: () => probeStop.sn, signal: scope.signal, onProgress: (done, total) => { snProbeProgress = { done, total, concurrency: probeConcurrency() }; update({ sensenova: snSnapshot() }); } }) };
   } finally { activeProbeScopes.delete(scope); }
   // snSnapshot() 现在含 probeProgress，末尾 update 不再丢失
-  const snTotal = snModels().length;
+  // 进度分母跟随本轮实际检测的目标数：检测选中 = 勾选数，检测全部 = 全量。
+  const snTotal = ids ? ids.length : snModelsList().length;
   snProbeProgress = { done: snTotal, total: snTotal, concurrency: probeConcurrency() };
   update({ sensenova: snSnapshot() });
   return { available: Object.values(snProbeResults).filter((item: any) => item?.ok === true).length };
 }
+
+// 写入门禁（四条线统一）：必须检测通过（ok）才允许写入，未检测 / 检测不可用一律拦。
+// 不按模型类型过滤——视频 / 图片 / 文字都可以，以探测结论为准。
+const snWritableModels = () => snModelsList().filter(m => snSelection.includes(m.upstream) && snProbeResults[m.upstream]?.ok === true);
+const agWritableModels = () => agModelsList().filter(m => agSelection.includes(m.upstream) && agProbeResults[m.upstream]?.ok === true);
+const acWritableModels = () => acModels().filter(m => acSelection.includes(m.upstream) && acModelProbe[m.upstream]?.reason === 'ok');
 
 // 切换写入目标：旧目标先摘掉自己的条目（否则两处都会指向这个本机转发口，
 // 关掉 MoBridge 后留下两份死配置），再持久化选择、立刻把当前勾选写进新目标。
@@ -1593,9 +1828,14 @@ async function setTarget(next) {
     try {
       let sync = null;
       if (serviceSettings.migrateOnTargetSwitch) {
-        // 先确保新目标三条线都可写，再清理旧目标；任一步失败都整体回滚。
-        sync = await writeAllSources(next);
-        if (previous !== 'trae' || traeInfo.owned) await writeAllSources(previous, true);
+        // 门禁拦下的来源（勾选了但未检测/检测未通过）：不迁移、也不清旧目标，避免两边都没条目。
+        const blocked = [];
+        if (snSelection.length && !snWritableModels().length) blocked.push('sensenova');
+        if (agSelection.length && !agWritableModels().length) blocked.push('agnes');
+        if (acSelection.length && !acWritableModels().length) blocked.push('atomcode');
+        // 先确保新目标各线都可写，再清理旧目标；任一步失败都整体回滚。
+        sync = await writeAllSources(next, false, blocked);
+        if (previous !== 'trae' || traeInfo.owned) await writeAllSources(previous, true, blocked);
         const updated = { ...settings, target: next };
         await atomicWrite(settingsFile, JSON.stringify(updated));
         settings = updated;
@@ -1790,9 +2030,20 @@ try {
       resetBase: async () => { const saved = await snSaveApiBase(dataDir, ''); snValidation = null; snProbeResults = {}; await snSyncState(); return saved },
       validate: snValidateAction,
       probe: snProbeAction,
-      selection: async value => { await snSaveSelection(dataDir, value?.ids); await snSyncState(); return { selection: snSelection, excluded: snChatModels().map(m => m.upstream).filter(id => !snSelection.includes(id)) } },
+      selection: async value => { await snSaveSelection(dataDir, value?.ids); await snSyncState(); return { selection: snSelection, excluded: snChatModelsList().map(m => m.upstream).filter(id => !snSelection.includes(id)) } },
       import: snImport,
       remove: snRemove,
+    },
+    agnes: {
+      saveKey: async value => { const keyMask = await agSaveKey(dataDir, value); agValidation = null; agProbeResults = {}; await agSyncState(); return { keyMask } },
+      clearKey: async () => { const removed = await agClearKey(dataDir); agValidation = null; agProbeResults = {}; agLastWrite = null; agDynamicModels = null; await agSyncState(); return { removed } },
+      saveBase: async value => { const saved = await agSaveApiBase(dataDir, value); agValidation = null; agProbeResults = {}; await agSyncState(); return saved },
+      resetBase: async () => { const saved = await agSaveApiBase(dataDir, ''); agValidation = null; agProbeResults = {}; await agSyncState(); return saved },
+      validate: agValidateAction,
+      probe: agProbeAction,
+      selection: async value => { await agSaveSelection(dataDir, value?.ids); await agSyncState(); return { selection: agSelection, excluded: agModelsList().map(m => m.upstream).filter(id => !agSelection.includes(id)) } },
+      import: agImport,
+      remove: agRemove,
     },
     atomcode: {
       detect: async () => { await acSyncState(); return acSnapshot() },
@@ -1844,7 +2095,7 @@ try {
     // 「停止检测」：三线探测循环的统一中断开关（底部进度条上的停止按钮触发）。
     // 标志位让未开始的模型直接跳过；abort 掐断每线在跑的请求——否则要等各自超时
     // （OC 默认 300s），用户看到的就是「停止中」挂很久。
-    stopProbes: () => { probeStop.oc = probeStop.sn = probeStop.ac = true; acLoginSkip = true; for (const c of activeProbeScopes) c.abort(); activeProbeScopes.clear(); return { stopped: true }; } });
+    stopProbes: () => { probeStop.oc = probeStop.sn = probeStop.ac = probeStop.ag = true; acLoginSkip = true; for (const c of activeProbeScopes) c.abort(); activeProbeScopes.clear(); return { stopped: true }; } });
   // 端口此时已由 createServer 安装真实路由；registry 只发布这个实际监听端口。
   familyRegistry = await startFamilyRegistry({
     port, dataDir, version: process.env.MOBRIDGE_VERSION || '0.2.1',
@@ -1871,6 +2122,10 @@ try {
   // acEnsureDaemon 本身是懒模式,谁先需要目录/探测/转发谁触发;完成后快照自动推送。
   void acRefreshCatalog(false).catch(() => {});
   update({ atomcode: acSnapshot() });
+  // SN 动态模型清单后台拉取（不阻塞 boot）：Key 在就拉，失败降级静态清单
+  if (snKey) void snRefreshDynamicModels().then(() => update({ sensenova: snSnapshot() })).catch(() => {});
+  // AG 动态模型清单后台拉取（同 SN 口径）
+  if (agKey) void agRefreshDynamicModels().then(() => update({ agnes: agSnapshot() })).catch(() => {});
   await refreshTargets();
   if (binary) {
     update({ bootStep: 'runtime', message: '正在启动 OpenCode 隔离模型服务' });

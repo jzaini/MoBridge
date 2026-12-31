@@ -33,7 +33,7 @@ async function readBody(req) {
 }
 function json(res, status, data) { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); }
 
-export function createServer({ server = http.createServer(), key, selectModel, backend, getModels, refresh, importModels, removeImported, removeAllWrites, findConfig, setSystemProxy, setTarget, inspectTargets, saveSettings, autoLocatePath, clearCache, sensenova, atomcode, probe, stopProbes, probeAllLines, writeAllTargets, status, onResult = (...args: any[]) => {}, onActivity } = {} as any) {
+export function createServer({ server = http.createServer(), key, selectModel, backend, getModels, refresh, importModels, removeImported, removeAllWrites, findConfig, setSystemProxy, setTarget, inspectTargets, saveSettings, autoLocatePath, clearCache, sensenova, agnes, atomcode, probe, stopProbes, probeAllLines, writeAllTargets, status, onResult = (...args: any[]) => {}, onActivity } = {} as any) {
   const active = new Set<any>();
   server.removeAllListeners('request');
   server.on('request', async (req, res) => {
@@ -93,6 +93,21 @@ export function createServer({ server = http.createServer(), key, selectModel, b
         if (action === 'selection') return json(res, 200, await sensenova.selection({ ids: body.ids }));
         if (action === 'import') return json(res, 200, await sensenova.import());
         if (action === 'remove') return json(res, 200, await sensenova.remove());
+        return json(res, 404, { error: { message: 'Not found' } });
+      }
+      // Agnes：与日日新同一套动作语义，第四条直连上游的接入线。
+      if (route.startsWith('/admin/agnes/') && req.method === 'POST') {
+        const action = route.slice('/admin/agnes/'.length);
+        const body = await readBody(req);
+        if (action === 'save-key') return json(res, 200, await agnes.saveKey(body.key));
+        if (action === 'clear-key') return json(res, 200, await agnes.clearKey());
+        if (action === 'save-base') return json(res, 200, await agnes.saveBase(body.apiBase));
+        if (action === 'reset-base') return json(res, 200, await agnes.resetBase());
+        if (action === 'validate') return json(res, 200, await agnes.validate());
+        if (action === 'probe') return json(res, 200, await agnes.probe(body.ids));
+        if (action === 'selection') return json(res, 200, await agnes.selection({ ids: body.ids }));
+        if (action === 'import') return json(res, 200, await agnes.import());
+        if (action === 'remove') return json(res, 200, await agnes.remove());
         return json(res, 404, { error: { message: 'Not found' } });
       }
       // AtomCode：安装 / 登录 / 目录刷新 / 网关 / 勾选 / 写入。它比日日新多两步本机动作。

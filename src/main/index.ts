@@ -149,6 +149,8 @@ const ACTIONS = ['refresh', 'probe', 'probe-stop', 'import', 'remove', 'remove-a
   'service-stop', 'service-start',
   // 日日新：与上面同一套动作语义，只是作用于直连上游的那条链路。
   'sn-save-key', 'sn-clear-key', 'sn-save-base', 'sn-reset-base', 'sn-validate', 'sn-probe', 'sn-selection', 'sn-import', 'sn-remove',
+  // Agnes：与日日新同一套动作语义（第四条直连上游的接入线）。
+  'ag-save-key', 'ag-clear-key', 'ag-save-base', 'ag-reset-base', 'ag-validate', 'ag-probe', 'ag-selection', 'ag-import', 'ag-remove',
   // AtomCode：多出「安装 / 登录 / 刷新目录 / 网关」四个本机动作。
   'ac-detect', 'ac-install', 'ac-login', 'ac-refresh', 'ac-save-gateway', 'ac-reset-gateway', 'ac-selection', 'ac-import', 'ac-remove',
   // AtomCode 单模型重测：与 sn-probe 同语义，只重跑勾选的那几个模型。
@@ -161,7 +163,7 @@ const ACTIONS = ['refresh', 'probe', 'probe-stop', 'import', 'remove', 'remove-a
   // 主进程在这里等决定。放在门禁之前——退出确认不属于任何"服务是否就绪"的语义。
   'quit-confirm', 'quit-cancel',
   // 引导式接入（Trae）：复制各类本机密钥到剪贴板（口令照旧不下发到页面）。
-  'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key',
+  'copy-bridge-key', 'copy-sensenova-key', 'copy-atomcode-key', 'copy-agnes-key',
   // 设置（服务侧的检测/缓存旋钮）与判定缓存清理。
   'settings', 'clear-cache'] as const
 type ActionName = (typeof ACTIONS)[number]
@@ -229,8 +231,8 @@ async function action(name: ActionName, value: unknown): Promise<Record<string, 
   if (name === 'quit-confirm') { quitResolver?.({ remove: (value as { remove?: boolean })?.remove === true }); return {} }
   if (name === 'quit-cancel') { quitResolver?.({ remove: false, cancelled: true }); return {} }
   // 引导式接入（Trae）的"复制密钥"：口令照旧不下发到页面，只进剪贴板。
-  if (name === 'copy-bridge-key' || name === 'copy-sensenova-key' || name === 'copy-atomcode-key') {
-    const fileMap: Record<string, string> = { 'copy-bridge-key': 'api-key', 'copy-sensenova-key': 'sensenova.key', 'copy-atomcode-key': 'atomcode-key' }
+  if (name === 'copy-bridge-key' || name === 'copy-sensenova-key' || name === 'copy-atomcode-key' || name === 'copy-agnes-key') {
+    const fileMap: Record<string, string> = { 'copy-bridge-key': 'api-key', 'copy-sensenova-key': 'sensenova.key', 'copy-atomcode-key': 'atomcode-key', 'copy-agnes-key': 'agnes.key' }
     const text = (await fs.readFile(path.join(dataDir, fileMap[name]), 'utf8')).trim()
     clipboard.writeText(text)
     return { copied: true }
@@ -297,10 +299,11 @@ async function action(name: ActionName, value: unknown): Promise<Record<string, 
     throw new Error(state.phase === 'reading' ? '正在重读模型目录，请稍候' : '请等待服务就绪后再操作')
   if (name === 'inspect-targets') return await callService('inspect-targets')
   // 日日新 / AtomCode 与普通动作共用主进程忙碌门禁，避免并发选择、安装或登录。
-  if (name.startsWith('sn-') || name.startsWith('ac-')) {
+  if (name.startsWith('sn-') || name.startsWith('ac-') || name.startsWith('ag-')) {
     actionBusy = name; publish()
     try {
       if (name.startsWith('sn-')) return await actionSensenova(name, value)
+      if (name.startsWith('ag-')) return await actionAgnes(name, value)
       return await actionAtomcode(name, value)
     } finally { actionBusy = false; publish() }
   }
@@ -359,6 +362,8 @@ async function actionSensenova(name: string, value: unknown): Promise<Record<str
   const body = route === 'save-key' ? { key: value }
     : route === 'save-base' ? { apiBase: value }
     : route === 'selection' ? { ids: value }
+    // probe 必须带上 ids——漏传会让「检测选中」退化成全量检测（既有 bug，2026-12-29 复核发现）。
+    : route === 'probe' ? { ids: value }
     : {};
   const key = (await fs.readFile(path.join(dataDir, 'api-key'), 'utf8')).trim();
   const response = await fetch(`http://127.0.0.1:${servicePort}/admin/sensenova/${route}`, {
@@ -366,6 +371,27 @@ async function actionSensenova(name: string, value: unknown): Promise<Record<str
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     // 鉴权会把每个模型都真跑一遍，给足时间；其余是本地快操作。
+    signal: AbortSignal.timeout(route === 'validate' || route === 'probe' ? 180000 : 20000),
+  });
+  const result = await response.json() as Record<string, unknown> & { error?: { message?: string } };
+  if (!response.ok) throw new Error(result.error?.message || `HTTP ${response.status}`);
+  await readState();
+  return result;
+}
+
+// Agnes 动作：统一转发到服务层的 /admin/agnes/*，与日日新同一套白名单与超时口径。
+async function actionAgnes(name: string, value: unknown): Promise<Record<string, unknown>> {
+  const route = name.slice(3);
+  const body = route === 'save-key' ? { key: value }
+    : route === 'save-base' ? { apiBase: value }
+    : route === 'selection' ? { ids: value }
+    : route === 'probe' ? { ids: value }
+    : {};
+  const key = (await fs.readFile(path.join(dataDir, 'api-key'), 'utf8')).trim();
+  const response = await fetch(`http://127.0.0.1:${servicePort}/admin/agnes/${route}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(route === 'validate' || route === 'probe' ? 180000 : 20000),
   });
   const result = await response.json() as Record<string, unknown> & { error?: { message?: string } };

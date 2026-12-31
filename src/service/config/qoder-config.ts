@@ -10,6 +10,7 @@ const PROVIDER_NAMES = {
   opencode: '墨桥 · OpenCode',
   atomcode: '墨桥 · AtomCode',
   sensenova: '墨桥 · 日日新',
+  agnes: '墨桥 · Agnes',
 } as const;
 
 // Qoder（阿里 Agentic 工作台，含 Qoder CN 桌面端）的 BYOK 自定义模型存在
